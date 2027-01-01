@@ -62,9 +62,9 @@ struct ScoreBadge: View {
                 } icon: {
                     Image(systemName: advancement.advances ? "arrow.up.right.circle.fill"
                                                            : "arrow.down.right.circle.fill")
+                        .foregroundStyle(Color.forAdvancement(advancement))
                 }
                 .font(verdictFont.weight(.semibold))
-                .foregroundStyle(Color.forAdvancement(advancement))
             } else {
                 StatusCapsule(text: advancement.displayName,
                               color: Color.forAdvancement(advancement))
@@ -76,8 +76,8 @@ struct ScoreBadge: View {
                 // Two different absences, and telling them apart is the difference between
                 // "re-run this in Settings" and "this was never debriefed".
                 .help(overallScore == nil
-                      ? "Not debriefed yet."
-                      : "Debriefed before verdicts existed — re-run in Settings.")
+                      ? "Not debriefed yet"
+                      : "Debriefed before verdicts existed — re-run in Settings")
         }
     }
 

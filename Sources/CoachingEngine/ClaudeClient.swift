@@ -43,7 +43,8 @@ public enum ClaudeError: Error, Equatable {
     case onlyTranscriptOnlyRounds
 }
 
-/// Only the cases a user can act on. The rest return nil and keep the system's default text.
+/// These reach the screen, so each is a plain sentence. An HTTP error's `body` is never quoted:
+/// it is the provider's text and can echo parts of the request.
 extension ClaudeError: LocalizedError {
     public var errorDescription: String? {
         switch self {
@@ -53,8 +54,32 @@ extension ClaudeError: LocalizedError {
             return "The Claude Code CLI failed: \(detail)"
         case .onlyTranscriptOnlyRounds:
             return "These rounds are transcript-only, so they are never sent to an LLM."
-        default:
-            return nil
+        case .httpStatus(let code, _):
+            return Self.message(forStatus: code)
+        case .refusal:
+            return "The model declined to answer. Try again, or pick a different model in Settings."
+        case .truncated:
+            return "The model’s reply was cut off before it finished. Try again."
+        case .schemaEnforcementFailed:
+            return "The model’s reply didn’t match the debrief format, twice in a row. Try again."
+        case .emptyResponse:
+            return "The model didn’t return a usable reply. Try again, or pick a different model in Settings."
+        case .chatUnsupported:
+            return "The selected provider can’t answer questions."
+        }
+    }
+
+    private static func message(forStatus code: Int) -> String {
+        switch code {
+        case 0:  // ClaudeCodeCLIClient: it ran, but reported an error or returned no envelope
+            return "The Claude Code CLI returned an error instead of a reply. Check that it is signed in, then try again."
+        case 401: return "The API key was rejected. Check it in Settings."
+        case 403: return "This API key isn’t allowed to use the selected model. Check both in Settings."
+        case 404: return "The model or server address wasn’t found. Check both in Settings."
+        case 413: return "The transcript is too long for this model."
+        case 429: return "The provider’s rate limit was reached. Wait a few minutes, then try again."
+        case 500...: return "The provider had a problem (HTTP \(code)). Try again in a few minutes."
+        default: return "The provider rejected the request (HTTP \(code)). Check the model in Settings and your account’s credit."
         }
     }
 }

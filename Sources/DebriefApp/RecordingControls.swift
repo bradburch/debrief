@@ -71,7 +71,7 @@ struct RecordingControls: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .accessibilityLabel("Remove grading criteria")
-                .help("Don't apply these criteria, and keep the planned call")
+                .help("Don’t apply these criteria, and keep the planned call")
             }
             .help(env.recordCriteria)
         }

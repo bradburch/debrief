@@ -157,7 +157,7 @@ struct MenuBarView: View {
                     Text("Ready to record").font(.caption).foregroundStyle(.secondary)
                 }
             } else {
-                statusIcon("phone.down.fill", color: .secondary)
+                statusIcon("waveform", color: .secondary)
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Debrief").font(.headline)
                     Text("No call detected").font(.caption).foregroundStyle(.secondary)

@@ -19,6 +19,13 @@ final class FakeAlerts: CallAlerting {
     func clear() { clearCount += 1 }
 }
 
+private struct FailingLLM: CoachingLLM {
+    func generateCoaching(systemPrompt: String, userMessage: String,
+                          dimensions: [String]) async throws -> CoachingResult {
+        throw ClaudeError.httpStatus(401, body: "")
+    }
+}
+
 @MainActor
 final class AppEnvironmentTests: XCTestCase {
     /// Coordinator + env built exactly the way RecordingCoordinatorTests.makeCoordinator does.
@@ -555,7 +562,7 @@ final class AppEnvironmentTests: XCTestCase {
         var draft = PlannedCallDraft(plan)
         draft.customInstructions = "Grade on API design."
         try db.deletePlannedCall(id: XCTUnwrap(plan.id))   // the call ran and finalized meanwhile
-        env.savePlannedCall(draft)
+        try env.savePlannedCall(draft)
 
         let saved = try XCTUnwrap(env.plannedCalls.first)
         XCTAssertEqual(env.plannedCalls.count, 1)
@@ -597,17 +604,84 @@ final class AppEnvironmentTests: XCTestCase {
         var draft = PlannedCallDraft()
         draft.companyName = "Acme"
         draft.roundType = .behavioral
-        env.savePlannedCall(draft)
+        try env.savePlannedCall(draft)
         XCTAssertEqual(env.plannedCalls.map(\.companyName), ["Acme"])
 
         var edit = PlannedCallDraft(try XCTUnwrap(env.plannedCalls.first))
         edit.companyName = "Acme Corp"
-        env.savePlannedCall(edit)
+        try env.savePlannedCall(edit)
         XCTAssertEqual(env.plannedCalls.map(\.companyName), ["Acme Corp"])
         XCTAssertEqual(env.plannedCalls.count, 1, "editing a plan must update it, not add a second")
 
         env.deletePlannedCall(id: try XCTUnwrap(env.plannedCalls.first?.id))
         XCTAssertTrue(env.plannedCalls.isEmpty)
+    }
+
+    /// The sheet closes only when this returns, so a failed write has to throw, not just log.
+    func testAFailedPlannedCallSaveThrows() throws {
+        let db = try AppDatabase.inMemory()
+        let env = try makeEnv(db: db)
+        try db.dbWriter.write { try $0.execute(sql: "DROP TABLE plannedCall") }
+        var draft = PlannedCallDraft()
+        draft.companyName = "Acme"
+        XCTAssertThrowsError(try env.savePlannedCall(draft))
+    }
+
+    private func insertPendingSession(_ db: AppDatabase) throws -> Int64 {
+        let company = try db.fetchOrCreateCompany(named: "Acme")
+        let id = try XCTUnwrap(db.insertSession(.init(
+            id: nil, companyId: company.id!, roundType: .behavioral, date: Date(),
+            durationSeconds: 60, contextNotes: "", coachingStatus: .pending)).id)
+        try db.insertSegments([.init(id: nil, sessionId: id, speaker: .you, tStart: 0, text: "hello there")])
+        return id
+    }
+
+    /// The sweep outlives the Settings tab, and the two sweeps must never run together: the
+    /// second to reach a session bails on its claim and reports it as handled.
+    func testRetrySweepPublishesItsStateAndExcludesTheRerun() async throws {
+        let db = try AppDatabase.inMemory()
+        let env = try makeEnv(db: db)
+        let id = try insertPendingSession(db)
+
+        env.startRetryPending()
+        XCTAssertTrue(env.isRetryingPending)
+        env.startRecoach()
+        XCTAssertFalse(env.isRecoaching, "a re-run started on top of a retry sweep")
+
+        try await waitUntil("the retry sweep never finished") { !env.isRetryingPending }
+        XCTAssertEqual(env.retryOutcome?.isProblem, false)
+        XCTAssertEqual(try db.sessionDetail(id: id)?.session.coachingStatus, .complete)
+
+        env.startRecoach()
+        XCTAssertTrue(env.isRecoaching)
+        env.startRetryPending()
+        XCTAssertFalse(env.isRetryingPending, "a retry sweep started on top of a re-run")
+        try await waitUntil("the re-run never finished") { !env.isRecoaching }
+    }
+
+    func testRetrySweepReportsFailures() async throws {
+        let db = try AppDatabase.inMemory()
+        let env = try makeEnv(db: db)
+        env.applyLLM(FailingLLM())
+        _ = try insertPendingSession(db)
+
+        env.startRetryPending()
+        try await waitUntil("the retry sweep never finished") { !env.isRetryingPending }
+        XCTAssertEqual(env.retryOutcome?.isProblem, true)
+        XCTAssertEqual(env.retryOutcome?.text, "1 failed — see the sessions list")
+    }
+
+    func testMenuBarSymbolRanking() {
+        func symbol(_ phase: RecordingPhase, jobs: Bool = false, attention: Bool = false,
+                    call: Bool = false) -> String {
+            DebriefApp.menuBarSymbol(phase: phase, hasActiveJobs: jobs, needsAttention: attention, callDetected: call)
+        }
+        XCTAssertEqual(symbol(.recording(started: Date()), jobs: true, attention: true, call: true), "record.circle.fill")
+        XCTAssertEqual(symbol(.failed(message: "x"), jobs: true), "exclamationmark.circle")
+        XCTAssertEqual(symbol(.idle, jobs: true, attention: true, call: true), "hourglass.circle")
+        XCTAssertEqual(symbol(.idle, attention: true, call: true), "exclamationmark.circle")
+        XCTAssertEqual(symbol(.idle, call: true), "phone.circle.fill")
+        XCTAssertEqual(symbol(.idle), "waveform.circle")
     }
 
     func testCallStartWhileRecordingDoesNotPostAlert() async throws {

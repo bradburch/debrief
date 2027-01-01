@@ -59,7 +59,7 @@ private struct PipelineList: View {
                     .font(.caption)
             }
             .buttonStyle(.link)
-            .help("Open Sessions; set the company in the session's title field")
+            .help("Open Sessions; set the company in the session’s title field")
         }
     }
 
@@ -69,23 +69,18 @@ private struct PipelineList: View {
                 ForEach(pipelines) { pipe in
                     VStack(alignment: .leading, spacing: Spacing.m) {
                         HStack(alignment: .center, spacing: Spacing.s) {
-                            NavigationLink(value: CompanyRoute(id: pipe.id)) {
-                                Text(verbatim: pipe.company.name).font(.title3.weight(.semibold))
-                            }
-                            .buttonStyle(.plain)
-                            .help("Open the \(pipe.company.name) overview")
+                            Text(verbatim: pipe.company.name).font(.title3.weight(.semibold))
                             CompanyStatusPicker(company: pipe.company, onChange: reload)
                             Spacer()
                             Text("\(pipe.sessions.count) round\(pipe.sessions.count == 1 ? "" : "s")")
                                 .font(.callout).foregroundStyle(.secondary)
                             // The chat moved into the overview; this is the way there.
-                            NavigationLink(value: CompanyRoute(id: pipe.id)) {
-                                Label("Overview", systemImage: "chevron.right")
-                                    .labelStyle(.titleAndIcon)
-                            }
-                            .controlSize(.small)
+                            NavigationLink("Overview", value: CompanyRoute(id: pipe.id))
+                                .controlSize(.small)
+                                .help("Open the \(pipe.company.name) overview")
+                                .accessibilityLabel("\(pipe.company.name) overview")
                         }
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        ScrollView(.horizontal) {
                             HStack(spacing: Spacing.xs) {
                                 ForEach(pipe.sessions) { s in
                                     roundTile(s)
@@ -121,7 +116,7 @@ private struct PipelineList: View {
                            overallScore: s.overallScore,
                            style: .stacked, showsPlaceholder: true)
                 Text(s.date.formatted(date: .abbreviated, time: .omitted))
-                    .font(.caption2).foregroundStyle(.tertiary)
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             .frame(width: 118, alignment: .leading)
             .padding(Spacing.s)
@@ -131,13 +126,25 @@ private struct PipelineList: View {
         }
         .buttonStyle(.plain)
         .help("Open this session")
-        .accessibilityLabel("\(s.roundType.displayName), \(s.date.formatted(date: .abbreviated, time: .omitted))")
+        .accessibilityLabel(s.accessibilityText)
     }
 
     private func reload() {
         // A company whose sessions were all renamed away is not a pipeline.
         pipelines = ((try? env.db.pipeline()) ?? []).filter { !$0.sessions.isEmpty }
         unassigned = (try? env.db.unassignedSessionCount()) ?? 0
+    }
+}
+
+private extension SessionSummary {
+    /// What a round's row or tile says to VoiceOver. An explicit label replaces everything
+    /// inside the button, so the verdict and score have to be spelled out here.
+    var accessibilityText: String {
+        var parts = [roundType.displayName, date.formatted(date: .abbreviated, time: .omitted)]
+        if let advancement { parts.append(advancement.displayName) }
+        if let overallScore { parts.append(String(format: "average %.1f", overallScore)) }
+        if advancement == nil, overallScore == nil { parts.append("not debriefed") }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -247,7 +254,7 @@ private struct CompanyOverviewView: View {
                     ScoreBadge(advancement: latestVerdict.advancement, overallScore: nil)
                     Text(latestVerdict.roundType.displayName).foregroundStyle(.secondary)
                 } else {
-                    Text("None yet").foregroundStyle(.tertiary)
+                    Text("None yet").foregroundStyle(.secondary)
                 }
             }
             .font(.callout)
@@ -279,7 +286,7 @@ private struct CompanyOverviewView: View {
     private func upcoming(_ o: CompanyOverview) -> some View {
         let plans = plans(for: o.company.name)
         VStack(alignment: .leading, spacing: Spacing.s) {
-            SectionHeader(title: "Upcoming", systemImage: "calendar") {
+            SectionHeader(title: "Upcoming") {
                 Button("Plan a call", systemImage: "calendar.badge.plus") {
                     var draft = PlannedCallDraft()
                     draft.companyName = o.company.name
@@ -289,7 +296,7 @@ private struct CompanyOverviewView: View {
                 .controlSize(.small)
             }
             if plans.isEmpty {
-                Text("Nothing planned.").font(.callout).foregroundStyle(.tertiary)
+                Text("Nothing planned").font(.callout).foregroundStyle(.secondary)
             }
             ForEach(plans) { plan in
                 Button { env.planningCall = PlannedCallDraft(plan) } label: {
@@ -312,9 +319,9 @@ private struct CompanyOverviewView: View {
     @ViewBuilder
     private func rounds(_ o: CompanyOverview) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            SectionHeader("Interviews", systemImage: "list.bullet").padding(.bottom, Spacing.s)
+            SectionHeader("Interviews").padding(.bottom, Spacing.s)
             if o.sessions.isEmpty {
-                Text("No recorded rounds.").font(.callout).foregroundStyle(.tertiary)
+                Text("No recorded rounds").font(.callout).foregroundStyle(.secondary)
             }
             ForEach(o.sessions) { s in
                 Button { env.revealSession(s.id) } label: {
@@ -341,7 +348,7 @@ private struct CompanyOverviewView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Open this session")
-                .accessibilityLabel("\(s.roundType.displayName), \(s.date.formatted(date: .abbreviated, time: .omitted))")
+                .accessibilityLabel("\(s.accessibilityText), \(Self.duration(s.durationSeconds))")
                 if s.id != o.sessions.last?.id { Divider() }
             }
         }
@@ -352,20 +359,12 @@ private struct CompanyOverviewView: View {
     private func weaknesses(_ o: CompanyOverview) -> some View {
         if !o.weaknessTags.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionHeader("Focus areas", systemImage: "scope")
+                SectionHeader("Focus areas")
                 // Most frequent first; a count only where it recurred, since a single
-                // round is the common case and "×1" on every tag is noise.
+                // round is the common case and "· 1" on every tag is noise.
                 FlowLayout(spacing: Spacing.xs) {
                     ForEach(o.weaknessTags, id: \.tag) { t in
-                        HStack(spacing: Spacing.xs) {
-                            Text(verbatim: dimensionDisplayName(t.tag))
-                            if t.count > 1 {
-                                Text("\(t.count)").monospacedDigit().foregroundStyle(.tertiary)
-                            }
-                        }
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.horizontal, Spacing.s).padding(.vertical, 3)
-                        .background(.quaternary, in: Capsule())
+                        StatusCapsule(text: dimensionDisplayName(t.tag) + (t.count > 1 ? " · \(t.count)" : ""))
                     }
                 }
             }
@@ -381,7 +380,7 @@ private struct CompanyOverviewView: View {
         }
         if !groups.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.m) {
-                SectionHeader(title: "Action items", systemImage: "checklist") {
+                SectionHeader(title: "Action items") {
                     Text("Latest round first").font(.caption)
                 }
                 ForEach(Array(groups.enumerated()), id: \.offset) { _, g in
@@ -389,12 +388,7 @@ private struct CompanyOverviewView: View {
                         Text("\(g.0.displayName) · \(g.1.formatted(date: .abbreviated, time: .omitted))")
                             .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         ForEach(Array(g.2.enumerated()), id: \.offset) { _, item in
-                            HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                                Image(systemName: "circle").font(.caption2).foregroundStyle(.tint)
-                                Text(item).font(.callout)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
-                            }
+                            BulletRow(text: item).font(.callout)
                         }
                     }
                 }
@@ -431,7 +425,7 @@ private struct ProcessNotes: View {
             if showsDivider { Divider() }
             VStack(alignment: .leading, spacing: Spacing.s) {
                 HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                    Label("Process & next steps", systemImage: "signpost.right")
+                    Text("Process & next steps")
                         .font(showsDivider ? .subheadline.weight(.semibold) : .headline)
                     Text("Latest first").font(.caption).foregroundStyle(.secondary)
                     Spacer()
@@ -489,12 +483,10 @@ private struct CompanyChatPanel: View {
                     VStack(alignment: .leading, spacing: Spacing.s) {
                         if messages.isEmpty {
                             VStack(spacing: Spacing.s) {
-                                Image(systemName: "bubble.left.and.text.bubble.right")
-                                    .font(.title).foregroundStyle(.tertiary)
                                 Text("Ask about \(sessionIds.count == 1 ? "this round" : "these \(sessionIds.count) rounds")")
                                     .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                                 Text("“What did they say about next steps?”")
-                                    .font(.caption).foregroundStyle(.tertiary)
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
@@ -528,7 +520,7 @@ private struct CompanyChatPanel: View {
                     .textFieldStyle(.plain)
                     .lineLimit(1...4)
                     .onSubmit(send)
-                    .padding(.horizontal, Spacing.m).padding(.vertical, 6)
+                    .padding(.horizontal, Spacing.m).padding(.vertical, Spacing.s)
                     .background(Color(nsColor: .textBackgroundColor),
                                 in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
@@ -564,7 +556,7 @@ private struct CompanyChatPanel: View {
                 // Drop the unanswered question so the history stays user/assistant alternating.
                 messages.removeLast()
                 draft = q
-                self.error = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+                self.error = error.localizedDescription
             }
             waiting = false
         }

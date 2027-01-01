@@ -18,7 +18,7 @@ struct FinalizeJobsSection: View {
                         Text(verbatim: name(for: job))
                             .font(.callout.weight(.medium)).lineLimit(1)
                         if let failure = job.failure {
-                            Text(failure).font(.caption).foregroundStyle(.red).lineLimit(3)
+                            Text(failure).font(.caption).lineLimit(5)
                         } else {
                             Text(job.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                         }

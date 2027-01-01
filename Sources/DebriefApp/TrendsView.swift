@@ -51,56 +51,52 @@ struct TrendsView: View {
                     SectionHeader(title: "Score dimensions over time") {
                         Text(roundFilter?.displayName ?? "All rounds")
                     }
-                    if scorePoints.isEmpty {
-                        Text("No scored sessions yet.").foregroundStyle(.secondary).padding()
-                    } else {
-                        // ScorePoint has no stable identity of its own, and two dimensions
-                        // scored on the same session share the same date — keying the chart
-                        // by \.date alone would collide. Wrap locally with a composite
-                        // (date + series) identity instead of touching Store's public type.
-                        Chart(identifiableScorePoints) { p in
-                            LineMark(x: .value("Date", p.date),
-                                     y: .value("Score", p.score),
-                                     series: .value("Dimension", p.dimension))
-                            .foregroundStyle(by: .value("Dimension", p.dimension))
-                            .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                            PointMark(x: .value("Date", p.date), y: .value("Score", p.score))
-                                .foregroundStyle(by: .value("Dimension", p.dimension))
-                                .symbolSize(24)
-                        }
-                        // Scores are a 1–5 forced choice; a 0 is not a bad score, it is not
-                        // a score. Anchoring the axis at 0 spent a fifth of the plot on a
-                        // value that can never appear and flattened the range that can.
-                        //
-                        // This domain CLIPS rather than rejects: a point outside 1...5 just
-                        // vanishes from the plot. That is tolerable only because the scores
-                        // are validated on the way in — `decodeCoaching` enforces the range
-                        // — so an out-of-range point means a decode bug, not a display one.
-                        .chartYScale(domain: 1...5)
-                        .chartYAxis { Self.subduedYAxis(values: .stride(by: 1)) }
-                        .chartXAxis { Self.subduedXAxis }
-                        .chartLegend(position: .bottom, alignment: .leading, spacing: Spacing.m)
-                        .frame(height: 260)
-                        // Not a per-round split. Keying the series by dimension+round made
-                        // this chart honest and unreadable at the same time: every base
-                        // dimension multiplies by the number of round types, which on a real
-                        // database was 48 lines and a rainbow legend. The ambiguity is worth
-                        // one sentence, not forty-eight series.
-                        //
-                        // Derived from the data on screen, never a hardcoded pair of names:
-                        // the rubric is markdown a user can edit, so which dimensions overlap
-                        // is a property of *their* prompts folder. The old fixed sentence
-                        // named two dimensions a custom round type may not even declare, and
-                        // stayed on screen when nothing overlapped at all.
-                        let mixed = Self.dimensionsSharedAcrossRounds(
-                            in: scorePoints.map { ($0.dimension, $0.roundType) })
-                        if roundFilter == nil, !mixed.isEmpty {
-                            InlineMessage(text: "\(mixed.map { "`\($0)`" }.joined(separator: ", ")) "
-                                 + "\(mixed.count == 1 ? "is scored by" : "are each scored by") "
-                                 + "more than one round type, with different definitions, so "
-                                 + "\(mixed.count == 1 ? "that line mixes" : "those lines mix") them. "
-                                 + "Filter to a round type to compare like with like.")
-                        }
+                    // ScorePoint has no stable identity of its own, and two dimensions
+                    // scored on the same session share the same date — keying the chart
+                    // by \.date alone would collide. Wrap locally with a composite
+                    // (date + series) identity instead of touching Store's public type.
+                    Chart(identifiableScorePoints) { p in
+                        LineMark(x: .value("Date", p.date),
+                                 y: .value("Score", p.score),
+                                 series: .value("Dimension", dimensionDisplayName(p.dimension)))
+                        .foregroundStyle(by: .value("Dimension", dimensionDisplayName(p.dimension)))
+                        .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                        PointMark(x: .value("Date", p.date), y: .value("Score", p.score))
+                            .foregroundStyle(by: .value("Dimension", dimensionDisplayName(p.dimension)))
+                            .symbolSize(24)
+                    }
+                    // Scores are a 1–5 forced choice; a 0 is not a bad score, it is not
+                    // a score. Anchoring the axis at 0 spent a fifth of the plot on a
+                    // value that can never appear and flattened the range that can.
+                    //
+                    // This domain CLIPS rather than rejects: a point outside 1...5 just
+                    // vanishes from the plot. That is tolerable only because the scores
+                    // are validated on the way in — `decodeCoaching` enforces the range
+                    // — so an out-of-range point means a decode bug, not a display one.
+                    .chartYScale(domain: 1...5)
+                    .chartYAxis { Self.subduedYAxis(values: .stride(by: 1)) }
+                    .chartXAxis { Self.subduedXAxis }
+                    .chartLegend(position: .bottom, alignment: .leading, spacing: Spacing.m)
+                    .frame(height: 260)
+                    // Not a per-round split. Keying the series by dimension+round made
+                    // this chart honest and unreadable at the same time: every base
+                    // dimension multiplies by the number of round types, which on a real
+                    // database was 48 lines and a rainbow legend. The ambiguity is worth
+                    // one sentence, not forty-eight series.
+                    //
+                    // Derived from the data on screen, never a hardcoded pair of names:
+                    // the rubric is markdown a user can edit, so which dimensions overlap
+                    // is a property of *their* prompts folder. The old fixed sentence
+                    // named two dimensions a custom round type may not even declare, and
+                    // stayed on screen when nothing overlapped at all.
+                    let mixed = Self.dimensionsSharedAcrossRounds(
+                        in: scorePoints.map { ($0.dimension, $0.roundType) })
+                    if roundFilter == nil, !mixed.isEmpty {
+                        InlineMessage(text: "\(mixed.map(dimensionDisplayName).joined(separator: ", ")) "
+                             + "\(mixed.count == 1 ? "is scored by" : "are each scored by") "
+                             + "more than one round type, with different definitions, so "
+                             + "\(mixed.count == 1 ? "that line mixes" : "those lines mix") them. "
+                             + "Filter to a round type to compare like with like.")
                     }
                 }
                 .card()
@@ -111,10 +107,10 @@ struct TrendsView: View {
                         Text("All rounds")
                     }
                     if tagCounts.isEmpty {
-                        Text("No tagged feedback yet.").foregroundStyle(.secondary).padding()
+                        Text("No tagged feedback yet").foregroundStyle(.secondary)
                     } else {
                         Chart(tagCounts) { item in
-                            BarMark(x: .value("Month", item.month),
+                            BarMark(x: .value("Month", Self.monthLabel(item.month)),
                                     y: .value("Count", item.count),
                                     width: .ratio(0.6))
                             .foregroundStyle(by: .value("Tag", dimensionDisplayName(item.tag)))
@@ -134,6 +130,15 @@ struct TrendsView: View {
             }
             .padding(Spacing.xl)
         }
+    }
+
+    /// "2026-12" (how the Store groups months) → "Dec 2026". Anything else comes back unchanged.
+    static func monthLabel(_ yearMonth: String, locale: Locale = .autoupdatingCurrent) -> String {
+        let parts = yearMonth.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 2, (1...12).contains(parts[1]),
+              let date = Calendar(identifier: .gregorian)
+                  .date(from: DateComponents(year: parts[0], month: parts[1])) else { return yearMonth }
+        return date.formatted(.dateTime.month(.abbreviated).year().locale(locale))
     }
 
     /// Hairline gridlines and secondary labels: the data carries the colour, not the frame.

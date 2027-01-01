@@ -81,7 +81,7 @@ struct InterviewTypesSection: View {
         // Real two-way bindings, not `.constant(x != nil)`: SwiftUI writes `false` back on
         // dismiss, and a constant binding drops that write — leaving the state non-nil so
         // the dialog re-presents itself immediately.
-        .alert("Can't delete this type", isPresented: binding(for: $deleteBlockedMessage)) {
+        .alert("Can’t delete this type", isPresented: binding(for: $deleteBlockedMessage)) {
             Button("OK") { deleteBlockedMessage = nil }
         } message: {
             Text(deleteBlockedMessage ?? "")
@@ -194,7 +194,7 @@ private struct TypeEditor: View {
                     if draft.isNew {
                         TextField("Name", text: $draft.name, prompt: Text("e.g. Take Home Review"))
                         if !draft.name.isEmpty, resolvedRawValue == nil {
-                            InlineMessage(text: "That name is already taken or can't be used as a filename.",
+                            InlineMessage(text: "That name is already taken or can’t be used as a filename.",
                                           kind: .error)
                         } else if let slug = resolvedRawValue {
                             LabeledContent("File", value: "\(slug).md")
@@ -203,7 +203,7 @@ private struct TypeEditor: View {
                     Toggle(isOn: $draft.transcriptOnly) {
                         Text("Transcript only")
                         Text(draft.transcriptOnly
-                             ? "No LLM call, no scores, and excluded from trends and re-coaching."
+                             ? "No LLM call, no scores, and excluded from trends and re-runs."
                              : "Scored using the dimensions declared in the prompt.")
                     }
                 } header: {

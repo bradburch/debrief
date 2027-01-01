@@ -36,4 +36,12 @@ final class TrendsViewTests: XCTestCase {
         XCTAssertEqual(TrendsView.dimensionsSharedAcrossRounds(in: points),
                        ["conciseness", "quantified_impact"])
     }
+
+    func testMonthLabelReadsAsAMonthAndPassesAnythingElseThrough() {
+        let en = Locale(identifier: "en_US")
+        XCTAssertEqual(TrendsView.monthLabel("2026-12", locale: en), "Dec 2026")
+        XCTAssertEqual(TrendsView.monthLabel("2026-01", locale: en), "Jan 2026")
+        XCTAssertEqual(TrendsView.monthLabel("2026-13", locale: en), "2026-13")
+        XCTAssertEqual(TrendsView.monthLabel("", locale: en), "")
+    }
 }

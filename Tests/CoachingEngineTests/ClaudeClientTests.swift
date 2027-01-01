@@ -242,6 +242,22 @@ final class ClaudeClientResponseMetaTests: XCTestCase {
         XCTAssertEqual(meta.thinking, "hmm")
         XCTAssertEqual(meta.text, "{")
     }
+
+    /// These reach the screen. Without a description the user sees "ClaudeError error 0", and a
+    /// quoted body could echo the request back at them.
+    func testEveryErrorIsASentenceAndNeverQuotesTheResponseBody() {
+        let codes = [0, 400, 401, 403, 404, 413, 429, 500, 529]
+        let errors = codes.map { ClaudeError.httpStatus($0, body: "BODY_MARKER") }
+            + [.refusal, .truncated, .schemaEnforcementFailed, .emptyResponse, .chatUnsupported,
+               .onlyTranscriptOnlyRounds]
+        for error in errors {
+            XCTAssertNotNil(error.errorDescription, "\(error)")
+            XCTAssertFalse(error.localizedDescription.contains("BODY_MARKER"), "\(error)")
+            XCTAssertTrue(error.localizedDescription.hasSuffix("."), "\(error)")
+        }
+        XCTAssertEqual(ClaudeError.httpStatus(401, body: "").localizedDescription,
+                       "The API key was rejected. Check it in Settings.")
+    }
 }
 
 private final class MetaBox: @unchecked Sendable { var meta: ResponseMeta? }

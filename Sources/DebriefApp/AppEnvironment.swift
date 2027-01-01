@@ -80,7 +80,9 @@ final class AppEnvironment: ObservableObject {
     /// can end at any time. Dropping the edit there would silently discard whatever was just
     /// typed, so the draft is re-inserted as a new plan instead: a duplicate row is trivially
     /// deletable, lost typing is not recoverable.
-    func savePlannedCall(_ draft: PlannedCallDraft) {
+    ///
+    /// Throws when the write fails, so the sheet can say so and stay open.
+    func savePlannedCall(_ draft: PlannedCallDraft) throws {
         var plan = draft.plannedCall
         plan.companyName = canonicalCompany(plan.companyName)
         do {
@@ -91,6 +93,7 @@ final class AppEnvironment: ObservableObject {
             }
         } catch {
             logger.error("could not save planned call: \(error.localizedDescription, privacy: .public)")
+            throw error
         }
         refreshPlannedCalls()
     }
@@ -214,10 +217,11 @@ final class AppEnvironment: ObservableObject {
     }
 
     /// Re-coaches every past session on the current rubric, publishing progress as it goes.
-    /// No-op if a run is already in flight.
+    /// No-op if either sweep is already in flight.
     func startRecoach() {
-        guard recoachTask == nil else { return }
+        guard !isSweeping else { return }
         recoachOutcome = nil
+        retryOutcome = nil
         recoachProgress = (0, 0)
         recoachTask = Task { [weak self] in
             guard let self else { return }
@@ -238,6 +242,29 @@ final class AppEnvironment: ObservableObject {
 
     func cancelRecoach() { recoachTask?.cancel() }
 
+    // "Retry pending debriefs", here for the same reason as the re-run above.
+    @Published private(set) var isRetryingPending = false
+    @Published private(set) var retryOutcome: RecoachOutcome?
+
+    /// Either sweep is running. They exclude each other: whichever reached a session second
+    /// would hit `coach()`'s claim, bail, and report it as handled.
+    var isSweeping: Bool { isRecoaching || isRetryingPending }
+
+    /// Retries every session still owed a debrief. No-op if either sweep is already in flight.
+    func startRetryPending() {
+        guard !isSweeping else { return }
+        isRetryingPending = true
+        retryOutcome = nil
+        Task {
+            let failed = await coaching.retryAllPending().count
+            retryOutcome = failed == 0
+                ? .init(text: "All caught up", symbol: "checkmark.circle.fill", isProblem: false)
+                : .init(text: "\(failed) failed — see the sessions list",
+                        symbol: "exclamationmark.triangle.fill", isProblem: true)
+            isRetryingPending = false
+        }
+    }
+
     /// Result of the last "Export all now" / folder-picked backfill run, surfaced in Settings.
     /// nil until a batch export has completed at least once.
     @Published var exportResult: String?
@@ -251,15 +278,15 @@ final class AppEnvironment: ObservableObject {
             let errors = coaching.exportAll(to: dir)
             await MainActor.run {
                 self.exportResult = errors.isEmpty
-                    ? "Export complete."
-                    : "Export finished with \(errors.count) error(s) — check the folder is writable."
+                    ? "Export complete"
+                    : "Export finished with \(errors.count) error\(errors.count == 1 ? "" : "s") — check the folder is writable"
             }
         }
     }
 
     static func outcome(total: Int, failed: Int, cancelled: Bool, completed: Int) -> RecoachOutcome {
         if total == 0 {
-            return .init(text: "No sessions with transcripts to re-coach.", symbol: "info.circle", isProblem: false)
+            return .init(text: "No sessions with transcripts to re-run", symbol: "info.circle", isProblem: false)
         }
         if cancelled {
             // Report failures too — the cancelled branch used to return first and hide them.
@@ -268,10 +295,10 @@ final class AppEnvironment: ObservableObject {
                          symbol: "stop.circle", isProblem: true)
         }
         if failed > 0 {
-            return .init(text: "\(total - failed) re-coached, \(failed) failed — see the sessions list.",
+            return .init(text: "\(total - failed) re-run, \(failed) failed — see the sessions list",
                          symbol: "exclamationmark.triangle.fill", isProblem: true)
         }
-        return .init(text: "Done — \(total) session\(total == 1 ? "" : "s") re-coached on the current rubric.",
+        return .init(text: "Done — \(total) session\(total == 1 ? "" : "s") re-run on the current rubric",
                      symbol: "checkmark.circle.fill", isProblem: false)
     }
 

@@ -788,8 +788,11 @@ public final class RecordingCoordinator: ObservableObject {
                 // transcript — would otherwise keep suppressing recovery of this directory.
                 try? RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: false), in: dir)
             }
+            // System errors end in a full stop and ours don't.
+            var reason = error.localizedDescription
+            if reason.hasSuffix(".") { reason.removeLast() }
             finishJob(jobId, sessionId: nil, status: "Failed",
-                      failure: "Finalize failed: \(error.localizedDescription). Audio kept at \(dir.path)")
+                      failure: "Couldn’t finish this debrief: \(reason). The audio is kept and can be recovered.")
             return nil
         }
     }

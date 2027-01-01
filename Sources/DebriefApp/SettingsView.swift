@@ -9,7 +9,6 @@ struct SettingsView: View {
     @State private var saved = false
     @State private var saveError: String?
     @AppStorage("keepAudioAfterTranscription") private var keepAudio = false
-    @State private var retryResult: String?
     @State private var confirmingRecoach = false
     @AppStorage("coachingModel") private var model = AnthropicClient.defaultModel
     @AppStorage("coachingProvider") private var provider = "anthropic"
@@ -44,6 +43,9 @@ struct SettingsView: View {
         !(ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? "").isEmpty
     }
 
+    /// Claude keys have a fixed prefix; saying so beats a Save button that is silently disabled.
+    private var hasBadKeyPrefix: Bool { !apiKey.isEmpty && !apiKey.hasPrefix("sk-ant-") }
+
     // Gates data-location relocation: a relaunch runs DataLocations.resolveAndReconcile(),
     // which MOVES the db directory before any store reopens. A same-volume move is a safe
     // rename, but a cross-volume move is copy-then-unlink — if the OLD instance is still
@@ -54,7 +56,7 @@ struct SettingsView: View {
     /// the list being empty — otherwise an undismissed success would block relocation.
     private var canRelocate: Bool {
         if case .idle = env.coordinator.recordingPhase,
-           !env.coordinator.hasActiveJobs, !env.isRecoaching { return true }
+           !env.coordinator.hasActiveJobs, !env.isSweeping { return true }
         return false
     }
 
@@ -67,7 +69,10 @@ struct SettingsView: View {
                     Text("Google Gemini").tag("gemini")
                     Text("Local / OpenAI-compatible").tag("openai_compat")
                 }
-                .onChange(of: provider) { env.rebuildCoaching() }
+                .onChange(of: provider) {
+                    resetSaveStatus()
+                    env.rebuildCoaching()
+                }
 
                 if provider == "claude_cli" {
                     claudeCLISettings
@@ -76,24 +81,14 @@ struct SettingsView: View {
                         HStack(spacing: Spacing.s) {
                             SecureField("API key", text: $apiKey, prompt: Text("sk-ant-…"))
                                 .labelsHidden()
-                            Button("Save") {
-                                do {
-                                    if apiKey.isEmpty {
-                                        try SecretStore.delete(key: "anthropic-api-key")
-                                    } else {
-                                        try SecretStore.save(key: "anthropic-api-key", value: apiKey)
-                                    }
-                                    env.rebuildCoaching()
-                                    saved = true
-                                    saveError = nil
-                                } catch {
-                                    saveError = "Could not save key: \(error.localizedDescription)"
-                                    saved = false
-                                }
-                            }.disabled(!apiKey.isEmpty && !apiKey.hasPrefix("sk-ant-"))
+                                .onChange(of: apiKey) { resetSaveStatus() }
+                            Button("Save key") { saveKey(apiKey, as: "anthropic-api-key") }
+                                .disabled(hasBadKeyPrefix)
                         }
                     }
-                    if apiKey.isEmpty && !envAPIKeyPresent {
+                    if hasBadKeyPrefix {
+                        InlineMessage(text: "Claude API keys start with sk-ant-", kind: .warning)
+                    } else if apiKey.isEmpty && !envAPIKeyPresent {
                         InlineMessage(text: "No API key configured — debriefs will not run.", kind: .warning)
                     } else if apiKey.isEmpty && envAPIKeyPresent {
                         InlineMessage(text: "Using ANTHROPIC_API_KEY from the environment.")
@@ -111,19 +106,8 @@ struct SettingsView: View {
                         HStack(spacing: Spacing.s) {
                             SecureField("API key", text: $geminiKey, prompt: Text("Google AI Studio key"))
                                 .labelsHidden()
-                            Button("Save key") {
-                                do {
-                                    if geminiKey.isEmpty {
-                                        try SecretStore.delete(key: "gemini-api-key")
-                                    } else {
-                                        try SecretStore.save(key: "gemini-api-key", value: geminiKey)
-                                    }
-                                    env.rebuildCoaching()
-                                    saved = true; saveError = nil
-                                } catch {
-                                    saveError = "Could not save key: \(error.localizedDescription)"; saved = false
-                                }
-                            }
+                                .onChange(of: geminiKey) { resetSaveStatus() }
+                            Button("Save key") { saveKey(geminiKey, as: "gemini-api-key") }
                         }
                     }
                     saveStatus
@@ -140,19 +124,8 @@ struct SettingsView: View {
                         HStack(spacing: Spacing.s) {
                             SecureField("API key", text: $compatKey, prompt: Text("Optional, for remote providers"))
                                 .labelsHidden()
-                            Button("Save key") {
-                                do {
-                                    if compatKey.isEmpty {
-                                        try SecretStore.delete(key: "openai-compat-api-key")
-                                    } else {
-                                        try SecretStore.save(key: "openai-compat-api-key", value: compatKey)
-                                    }
-                                    env.rebuildCoaching()
-                                    saved = true; saveError = nil
-                                } catch {
-                                    saveError = "Could not save key: \(error.localizedDescription)"; saved = false
-                                }
-                            }
+                                .onChange(of: compatKey) { resetSaveStatus() }
+                            Button("Save key") { saveKey(compatKey, as: "openai-compat-api-key") }
                         }
                     }
                     saveStatus
@@ -179,21 +152,21 @@ struct SettingsView: View {
                 // second hits `coach()`'s claim and bails, then reports the session as handled
                 // when nothing of its own ran.
                 LabeledContent {
-                    Button("Retry pending debriefs") {
-                        Task {
-                            let errors = await env.coaching.retryAllPending()
-                            retryResult = errors.isEmpty ? "All caught up." : "\(errors.count) failed — see sessions list."
-                        }
+                    HStack(spacing: Spacing.s) {
+                        if env.isRetryingPending { ProgressView().controlSize(.small) }
+                        Button("Retry pending debriefs") { env.startRetryPending() }
+                            .disabled(env.coordinator.hasActiveJobs || env.isSweeping)
                     }
-                    .disabled(env.coordinator.hasActiveJobs || env.isRecoaching)
                 } label: {
                     Text("Pending debriefs")
-                    if env.coordinator.hasActiveJobs || env.isRecoaching {
-                        Text(env.isRecoaching
-                             ? "Re-running debriefs — try again when that finishes."
-                             : "Finishing a debrief — try again in a moment.")
-                    } else if let retryResult {
-                        Text(retryResult)
+                    if env.isRetryingPending {
+                        Text("Retrying…")
+                    } else if env.isRecoaching {
+                        Text("Re-running debriefs — try again when that finishes.")
+                    } else if env.coordinator.hasActiveJobs {
+                        Text("Finishing a debrief — try again in a moment.")
+                    } else if let outcome = env.retryOutcome {
+                        outcomeLabel(outcome)
                     }
                 }
                 LabeledContent {
@@ -203,7 +176,7 @@ struct SettingsView: View {
                         // finalize is coaching it, and `coach()` would (correctly) bail on it —
                         // reporting it as done on the current rubric when it hasn't been re-run.
                         Button("Re-run debriefs on current rubric") { confirmingRecoach = true }
-                            .disabled(env.isRecoaching || env.coordinator.hasActiveJobs)
+                            .disabled(env.isSweeping || env.coordinator.hasActiveJobs)
                     }
                 } label: {
                     Text("Re-run all debriefs")
@@ -217,15 +190,13 @@ struct SettingsView: View {
                              ? "Starting…"
                              : progress.done == 0
                                ? "Starting \(progress.total) debrief\(progress.total == 1 ? "" : "s")…"
-                               : "Re-coaching \(min(progress.done + 1, progress.total)) of \(progress.total)…")
+                               : "Re-running \(min(progress.done + 1, progress.total)) of \(progress.total)…")
                             .font(.caption)
                     }
                     .progressViewStyle(.linear)
                 }
                 if let outcome = env.recoachOutcome {
-                    Label(outcome.text, systemImage: outcome.symbol)
-                        .font(.caption)
-                        .foregroundStyle(outcome.isProblem ? Color.orange : Color.green)
+                    outcomeLabel(outcome).font(.caption)
                 }
                 LabeledContent("Prompts") {
                     Button("Open prompts folder") {
@@ -278,7 +249,7 @@ struct SettingsView: View {
                 LabeledContent("Calendar access", value: authorizationStatusText(calendarAuthStatus))
                 if calendarAuthStatus == .fullAccess {
                     if calendars.isEmpty {
-                        Text("No calendars found on this Mac.")
+                        Text("No calendars found on this Mac")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         Picker("Interview calendar", selection: $interviewCalendarID) {
@@ -315,7 +286,7 @@ struct SettingsView: View {
                             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")!)
                         }
                     } label: {
-                        Text("Access denied")
+                        Text("Access")
                         Text("Enable it in System Settings, then click Refresh.")
                     }
                 }
@@ -340,7 +311,7 @@ struct SettingsView: View {
 
             Section {
                 if !canRelocate {
-                    InlineMessage(text: "Finish or stop any recording and re-coaching before changing these — the move happens on relaunch.")
+                    InlineMessage(text: "Finish or stop any recording or re-run before changing these — the move happens on relaunch.")
                 }
                 locationRow("Recordings", desiredKey: "audioDirDesired", actualKey: "audioDirActual",
                             errorKey: "audioDirError", subdir: "recordings",
@@ -410,7 +381,7 @@ struct SettingsView: View {
     private func authorizationStatusText(_ status: EKAuthorizationStatus) -> String {
         switch status {
         case .fullAccess: return "Granted"
-        case .denied: return "Denied — enable in System Settings > Privacy & Security > Calendars"
+        case .denied: return "Denied"
         case .restricted: return "Restricted by device management"
         case .writeOnly: return "Write-only access — not enough to read events, request access again"
         case .notDetermined: return "Not yet requested"
@@ -448,10 +419,10 @@ struct SettingsView: View {
         switch provider {
         case "claude_cli":
             return "Bills your Claude subscription instead of an API key; needs the CLI installed and signed in. "
-                + "Rate limits can throttle re-runs, there's no JSON schema, and a CLI update could break it — "
-                + "this isn't a supported integration."
+                + "Rate limits can throttle re-runs, there’s no JSON schema, and a CLI update could break it — "
+                + "this isn’t a supported integration."
         case "gemini":
-            return "Uses Gemini's OpenAI-compatible endpoint, so there's no enforced JSON schema — "
+            return "Uses Gemini’s OpenAI-compatible endpoint, so there’s no enforced JSON schema — "
                 + "coaching quality depends on the model you pick."
         case "anthropic":
             return "The model applies to the next debrief you generate."
@@ -469,10 +440,46 @@ struct SettingsView: View {
     @ViewBuilder
     private var saveStatus: some View {
         if saved {
-            Label("Saved", systemImage: "checkmark.circle.fill")
-                .font(.caption).foregroundStyle(.green)
+            Label {
+                Text("Saved")
+            } icon: {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+            .font(.caption)
         }
         if let saveError { InlineMessage(text: saveError, kind: .error) }
+    }
+
+    private func saveKey(_ value: String, as name: String) {
+        do {
+            if value.isEmpty {
+                try SecretStore.delete(key: name)
+            } else {
+                try SecretStore.save(key: name, value: value)
+            }
+            env.rebuildCoaching()
+            saved = true
+            saveError = nil
+        } catch {
+            saved = false
+            saveError = "Couldn’t save key: \(error.localizedDescription)"
+        }
+    }
+
+    /// One `saved`/`saveError` pair serves all three key fields, so it must not outlive the
+    /// field or provider it was about.
+    private func resetSaveStatus() {
+        saved = false
+        saveError = nil
+    }
+
+    /// How a sweep ended. The colour is in the icon only.
+    private func outcomeLabel(_ outcome: AppEnvironment.RecoachOutcome) -> some View {
+        Label {
+            Text(outcome.text)
+        } icon: {
+            Image(systemName: outcome.symbol).foregroundStyle(outcome.isProblem ? Color.orange : Color.green)
+        }
     }
 
     private func refreshCalendarSection() {
@@ -490,7 +497,7 @@ struct SettingsView: View {
         let knownRoundTypes = env.prompts.availableRoundTypes().map(\.rawValue)
         let count = CalendarEvents.shared.upcoming(calendarID: interviewCalendarID,
                                                     knownRoundTypes: knownRoundTypes).count
-        calendarUpcomingText = "\(count) upcoming interview\(count == 1 ? "" : "s") visible in this calendar."
+        calendarUpcomingText = "\(count) upcoming interview\(count == 1 ? "" : "s") visible in this calendar"
     }
 
     private func revealCalendarFile() {
@@ -547,7 +554,7 @@ struct SettingsView: View {
                 Text("Pending after relaunch: \(desired)")
             }
             if let err {
-                Label(err, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                InlineMessage(text: err, kind: .warning)
             }
         }
     }
