@@ -33,6 +33,8 @@ public enum ClaudeError: Error, Equatable {
     case httpStatus(Int, body: String)
     case refusal
     case truncated
+    /// Claude 5.6+: the output never matched the JSON schema, twice in a row.
+    case schemaEnforcementFailed
     case emptyResponse
     case chatUnsupported
 }
@@ -59,11 +61,12 @@ public struct ResponseMeta: Sendable {
     }
     /// The model that served the request, from the response — not the one asked for.
     public let model: String
-    public let usage: Usage
+    /// `var` so the eval harness can add up a discarded response and its resend.
+    public var usage: Usage
     public let stopReason: String?
     /// Concatenated `thinking` blocks; often empty (5.x models omit thinking text by default).
     public let thinking: String
-    /// First non-empty text block, nil when there was none.
+    /// The text block the caller reads (see `AnthropicClient.send`), nil when there was none.
     public let text: String?
     /// Wall-clock of the single URLSession call that produced this response.
     public let latency: TimeInterval
@@ -72,7 +75,7 @@ public struct ResponseMeta: Sendable {
 public struct AnthropicClient: CoachingLLM {
     /// Single source of truth for the default model — also referenced by the app's
     /// model setting so the picker default and the client default can't drift apart.
-    public static let defaultModel = "claude-opus-5-5"
+    public static let defaultModel = "claude-opus-5-6"
 
     let apiKey: String
     let model: String
@@ -99,8 +102,8 @@ public struct AnthropicClient: CoachingLLM {
             : ["type": "adaptive"]
     }
 
-    /// Opus 5.5 and Haiku 5.5 default to effort `medium` (Opus 4.8 was `high`), so pin it or
-    /// the "best quality" default silently coaches shallower. Haiku 4.5 rejects `effort`.
+    /// Opus 5.6, Sonnet 5.6 and Haiku 5.5 default to effort `medium` (Fable 5.2 is `high`), so
+    /// pin it or the "best quality" default silently coaches shallower. Haiku 4.5 rejects `effort`.
     func outputConfig(dimensions: [String]) -> [String: Any] {
         var config: [String: Any] = ["format": ["type": "json_schema",
                                                 "schema": Self.outputSchema(dimensions: dimensions)]]
@@ -172,14 +175,20 @@ public struct AnthropicClient: CoachingLLM {
 
     public func generateCoaching(systemPrompt: String, userMessage: String,
                                  dimensions: [String]) async throws -> CoachingResult {
-        let text = try await send([
+        let body: [String: Any] = [
             "model": model,
             "max_tokens": 16000,
             "thinking": thinkingParam,
             "system": systemPrompt,
             "messages": [["role": "user", "content": userMessage]],
             "output_config": outputConfig(dimensions: dimensions),
-        ])
+        ]
+        let text: String
+        do { text = try await send(body, json: true) } catch ClaudeError.schemaEnforcementFailed {
+            // The request is valid, so a resend can succeed — but each attempt bills, so only
+            // one. A second failure leaves the session retryable, like any other failed debrief.
+            text = try await send(body, json: true)
+        }
         return try JSONDecoder().decode(CoachingResult.self, from: Data(text.utf8))
     }
 
@@ -190,11 +199,13 @@ public struct AnthropicClient: CoachingLLM {
             "thinking": thinkingParam,
             "system": system,
             "messages": messages.map { ["role": $0.role.rawValue, "content": $0.content] },
-        ])
+        ], json: false)
     }
 
-    /// POSTs a Messages API body and returns the first non-empty text block.
-    func send(_ body: [String: Any]) async throws -> String {
+    /// POSTs a Messages API body and returns one non-empty text block: the last for schema
+    /// (`json`) requests, because on Claude 5.6 an earlier block can hold unfinished JSON; the
+    /// first for chat.
+    func send(_ body: [String: Any], json: Bool) async throws -> String {
         var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 300
@@ -219,7 +230,8 @@ public struct AnthropicClient: CoachingLLM {
             let usage: ResponseMeta.Usage?
         }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
-        let text = envelope.content.first(where: { $0.type == "text" && $0.text?.isEmpty == false })?.text
+        let texts = envelope.content.filter { $0.type == "text" }.compactMap(\.text).filter { !$0.isEmpty }
+        let text = json ? texts.last : texts.first
         // Before the refusal/truncation throws, so a clipped or refused call still reports
         // what it billed.
         onResponse?(ResponseMeta(
@@ -231,6 +243,7 @@ public struct AnthropicClient: CoachingLLM {
         switch envelope.stop_reason {
         case "refusal": throw ClaudeError.refusal
         case "max_tokens": throw ClaudeError.truncated
+        case "schema_enforcement_failed": throw ClaudeError.schemaEnforcementFailed
         default: break
         }
         guard let text else { throw ClaudeError.emptyResponse }

@@ -47,7 +47,7 @@ final class ClaudeClientTests: XCTestCase {
             XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-version"), "2023-06-01")
             // Verify the request body carries model + structured output config.
             let body = try! JSONSerialization.jsonObject(with: request.bodyData()) as! [String: Any]
-            XCTAssertEqual(body["model"] as? String, "claude-opus-5-5")
+            XCTAssertEqual(body["model"] as? String, "claude-opus-5-6")
             XCTAssertNotNil((body["output_config"] as? [String: Any])?["format"])
             return (200, self.envelope(text: Self.goodPayload))
         }
@@ -102,6 +102,46 @@ final class ClaudeClientTests: XCTestCase {
         } catch let e as ClaudeError { XCTAssertEqual(e, .truncated) } catch { XCTFail("\(error)") }
     }
 
+    /// On Claude 5.6 an earlier text block can hold unfinished JSON; the answer is the last one.
+    func testCoachingReadsLastTextBlock() async throws {
+        MockURLProtocol.handler = { _ in
+            (200, try! JSONSerialization.data(withJSONObject: [
+                "content": [["type": "text", "text": #"{"prose_debrief":"Goo"#], ["type": "text", "text": Self.goodPayload]],
+                "stop_reason": "end_turn",
+            ] as [String: Any]))
+        }
+        let result = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+        XCTAssertEqual(result.proseDebrief, "Good interview.")
+    }
+
+    /// The mismatched response is discarded even though its text would decode.
+    func testSchemaEnforcementFailureIsDiscardedAndResentOnce() async throws {
+        nonisolated(unsafe) var calls = 0
+        MockURLProtocol.handler = { _ in
+            calls += 1
+            return calls == 1
+                ? (200, self.envelope(text: Self.goodPayload.replacingOccurrences(of: "Good", with: "Discarded"),
+                                      stopReason: "schema_enforcement_failed"))
+                : (200, self.envelope(text: Self.goodPayload))
+        }
+        let result = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+        XCTAssertEqual(result.proseDebrief, "Good interview.")
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testSchemaEnforcementFailureGivesUpAfterOneResend() async {
+        nonisolated(unsafe) var calls = 0
+        MockURLProtocol.handler = { _ in
+            calls += 1
+            return (200, self.envelope(text: Self.goodPayload, stopReason: "schema_enforcement_failed"))
+        }
+        do {
+            _ = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+            XCTFail("expected throw")
+        } catch let e as ClaudeError { XCTAssertEqual(e, .schemaEnforcementFailed) } catch { XCTFail("\(error)") }
+        XCTAssertEqual(calls, 2, "each attempt bills, so the resend is bounded")
+    }
+
     func testRequestBodyUsesConfiguredModel() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockURLProtocol.self]
@@ -138,6 +178,10 @@ final class ClaudeClientTests: XCTestCase {
         // Sonnet 5.5 400s on "disabled" and on budget_tokens; adaptive is its only on-mode.
         let sonnet55 = try await thinking(forModel: "claude-sonnet-5-5")
         XCTAssertEqual(sonnet55["type"] as? String, "adaptive")
+        for current in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+            let config = try await thinking(forModel: current)
+            XCTAssertEqual(config["type"] as? String, "adaptive", current)
+        }
         // Haiku 4.5 rejects adaptive (400); it must get enabled + a budget under max_tokens.
         let haiku = try await thinking(forModel: "claude-haiku-4-5-20251001")
         XCTAssertEqual(haiku["type"] as? String, "enabled")

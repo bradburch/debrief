@@ -18,7 +18,7 @@ struct SettingsView: View {
     @AppStorage("geminiModel") private var geminiModel = ""
     @State private var geminiKey = SecretStore.read(key: "gemini-api-key") ?? ""
     @AppStorage("claudeCLIPath") private var claudeCLIPath = ""
-    @AppStorage("claudeCLIModel") private var claudeCLIModel = "claude-opus-5-5"
+    @AppStorage("claudeCLIModel") private var claudeCLIModel = AnthropicClient.defaultModel
     @State private var compatKey = SecretStore.read(key: "openai-compat-api-key") ?? ""
     @AppStorage("exportDirectory") private var exportDir = ""
     @State private var relaunchPrompt: RelaunchPrompt?
@@ -31,10 +31,12 @@ struct SettingsView: View {
     @State private var calendarUpcomingText = ""
     private struct RelaunchPrompt: Identifiable { let id = UUID(); let dir: String }
 
-    private let modelOptions: [(label: String, id: String)] = [
-        ("Opus 5.5 — best quality (default)", "claude-opus-5-5"),
-        ("Fable 5.1 — most capable, priciest", "claude-fable-5-1"),
-        ("Sonnet 5.5 — balanced", "claude-sonnet-5-5"),
+    /// Dropping an id from here? Add it to `AppEnvironment.supersededModels`, or anyone who had
+    /// picked it gets a blank picker.
+    static let modelOptions: [(label: String, id: String)] = [
+        ("Opus 5.6 — best quality (default)", "claude-opus-5-6"),
+        ("Fable 5.2 — most capable, priciest", "claude-fable-5-2"),
+        ("Sonnet 5.6 — balanced", "claude-sonnet-5-6"),
         ("Haiku 5.5 — fastest, cheapest", "claude-haiku-5-5"),
     ]
 
@@ -98,7 +100,7 @@ struct SettingsView: View {
                     }
                     saveStatus
                     Picker("Model", selection: $model) {
-                        ForEach(modelOptions, id: \.id) { Text($0.label).tag($0.id) }
+                        ForEach(Self.modelOptions, id: \.id) { Text($0.label).tag($0.id) }
                     }
                     .onChange(of: model) { env.rebuildCoaching() }
                 } else if provider == "gemini" {
@@ -430,7 +432,7 @@ struct SettingsView: View {
         TextField("CLI path", text: $claudeCLIPath,
                   prompt: Text("~/.local/bin/claude"))
             .onChange(of: claudeCLIPath) { env.rebuildCoaching() }
-        TextField("Model", text: $claudeCLIModel, prompt: Text("claude-opus-5-5"))
+        TextField("Model", text: $claudeCLIModel, prompt: Text(AnthropicClient.defaultModel))
             .onChange(of: claudeCLIModel) { env.rebuildCoaching() }
     }
 

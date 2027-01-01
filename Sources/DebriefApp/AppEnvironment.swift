@@ -403,6 +403,7 @@ final class AppEnvironment: ObservableObject {
         // plan for a call that was never recorded drops off every surface after 24h while
         // staying in the table — including the surface with its delete button.
         _ = try? db.purgeStalePlannedCalls()
+        Self.upgradeStoredModels()
         refreshRecoverables()
         refreshPlannedCalls()
         startTimers()
@@ -454,6 +455,28 @@ final class AppEnvironment: ObservableObject {
             ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? ""
     }
 
+    /// Every model id Settings has offered and since dropped → the same tier's current id. A
+    /// stored id matching no picker tag renders the picker blank while still being sent.
+    nonisolated static let supersededModels = [
+        "claude-opus-4-8": "claude-opus-5-6",
+        "claude-opus-5": "claude-opus-5-6",
+        "claude-opus-5-5": "claude-opus-5-6",
+        "claude-fable-5-1": "claude-fable-5-2",
+        "claude-sonnet-5": "claude-sonnet-5-6",
+        "claude-sonnet-5-5": "claude-sonnet-5-6",
+        "claude-haiku-4-5-20251001": "claude-haiku-5-5",
+    ]
+
+    /// Launch sweep, run from `init` — before Settings can render and before `live()` resolves
+    /// the real LLM. Anything not in the table (a hand-typed CLI alias, say) is left alone.
+    nonisolated static func upgradeStoredModels(in defaults: UserDefaults = .standard) {
+        for key in ["coachingModel", "claudeCLIModel"] {
+            if let successor = defaults.string(forKey: key).flatMap({ supersededModels[$0] }) {
+                defaults.set(successor, forKey: key)
+            }
+        }
+    }
+
     nonisolated static func resolveModel() -> String {
         UserDefaults.standard.string(forKey: "coachingModel") ?? AnthropicClient.defaultModel
     }
@@ -469,7 +492,7 @@ final class AppEnvironment: ObservableObject {
             return ClaudeCodeCLIClient(executable: cli,
                                        model: d.string(forKey: "claudeCLIModel").flatMap {
                                            $0.isEmpty ? nil : $0
-                                       } ?? "claude-opus-5-5")
+                                       } ?? AnthropicClient.defaultModel)
         }
         if d.string(forKey: "coachingProvider") == "gemini" {
             return OpenAICompatibleClient(

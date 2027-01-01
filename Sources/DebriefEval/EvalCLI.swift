@@ -38,9 +38,9 @@ struct EvalCLI {
         }
 
         let out = URL(fileURLWithPath: a["--out"] ?? ".claude/hillclimb/coaching")
-        let judgeModel = a["--judge-model"] ?? "claude-opus-5-5"
+        let judgeModel = a["--judge-model"] ?? "claude-opus-5-6"
         var cfg = EvalConfig(
-            models: (a["--models"] ?? "claude-sonnet-5-5,claude-haiku-5-5").split(separator: ",").map(String.init),
+            models: (a["--models"] ?? "claude-sonnet-5-6,claude-haiku-5-5").split(separator: ",").map(String.init),
             reps: max(1, try int("--reps", 5)),
             casePatterns: a["--cases"]?.split(separator: ",").map(String.init) ?? [],
             judgeModel: judgeModel == "none" ? nil : judgeModel,

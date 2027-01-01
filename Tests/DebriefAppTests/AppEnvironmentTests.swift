@@ -124,6 +124,33 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertEqual(env.recordCompany, "", "metadata should clear after auto-stop, like manual stop")
     }
 
+    /// A stored id matching no picker tag shows a blank picker, so `init` must have mapped it
+    /// before Settings can render.
+    func testLaunchUpgradesSupersededStoredModels() throws {
+        let d = UserDefaults.standard
+        defer { ["coachingModel", "claudeCLIModel"].forEach(d.removeObject) }
+        d.set("claude-sonnet-5-5", forKey: "coachingModel")
+        d.set("claude-opus-5-5", forKey: "claudeCLIModel")
+        _ = try makeEnv(db: .inMemory())
+        XCTAssertEqual(AppEnvironment.resolveModel(), "claude-sonnet-5-6")
+        XCTAssertEqual(d.string(forKey: "claudeCLIModel"), "claude-opus-5-6")
+
+        // Current ids and hand-typed CLI aliases are left alone; an unset key stays unset.
+        d.removeObject(forKey: "coachingModel")
+        d.set("opus", forKey: "claudeCLIModel")
+        AppEnvironment.upgradeStoredModels()
+        XCTAssertNil(d.string(forKey: "coachingModel"))
+        XCTAssertEqual(d.string(forKey: "claudeCLIModel"), "opus")
+    }
+
+    /// Fails at the next model bump if a successor in the table is itself no longer offered.
+    func testSupersededModelsMapOntoOfferedOnes() {
+        let offered = Set(SettingsView.modelOptions.map(\.id))
+        XCTAssertTrue(offered.contains(AnthropicClient.defaultModel))
+        XCTAssertTrue(offered.isSuperset(of: AppEnvironment.supersededModels.values))
+        XCTAssertTrue(offered.isDisjoint(with: AppEnvironment.supersededModels.keys))
+    }
+
     func testResolveLLMDispatchesOnProvider() {
         let d = UserDefaults.standard
         defer {
