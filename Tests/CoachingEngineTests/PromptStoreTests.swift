@@ -175,6 +175,7 @@ final class PromptStoreTests: XCTestCase {
         XCTAssertTrue(prompt.contains("STAR"))                      // overlay present
         XCTAssertTrue(prompt.contains("weakness_tags"))             // base rubric present
         XCTAssertTrue(prompt.contains("- rambling_intro (x3)"))     // history present
+        XCTAssertTrue(prompt.contains("it is not a streak"))        // and says what (xN) counts
         let starIndex = prompt.range(of: "STAR")!.lowerBound
         let historyIndex = prompt.range(of: "rambling_intro (x3)")!.lowerBound
         XCTAssertLessThan(starIndex, historyIndex, "history section comes last")

@@ -83,7 +83,7 @@ final class CoachingIntegrationTests: XCTestCase {
         let model = ProcessInfo.processInfo.environment["DEBRIEF_MODEL"] ?? AnthropicClient.defaultModel
         return try await AnthropicClient(apiKey: key, model: model).generateCoaching(
             systemPrompt: try store.assembleSystemPrompt(roundType: round, historyTags: []),
-            userMessage: "Round type: \(round.displayName)\n\nTranscript:\n\(transcript)",
+            userMessage: "Round type: \(round.displayName)\n\n\(CoachingService.taggedTranscript(transcript))",
             dimensions: try store.dimensions(for: round))
     }
 

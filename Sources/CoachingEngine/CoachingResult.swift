@@ -62,6 +62,10 @@ public struct CoachingResult: Codable, Equatable, Sendable {
     /// and lets OpenAICompatibleClient's candidate scan skip a bad object and keep looking.
     /// Clamping was the alternative and is worse — it silently invents a score the judge
     /// never gave.
+    ///
+    /// Empty or "placeholder" prose is rejected for the same reason: five debriefs were stored
+    /// as complete with nothing in them. Only model output is decoded as this type — stored
+    /// rows are read as `FeedbackRecord` — so an old row with no rationale still opens.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         proseDebrief = try c.decode(String.self, forKey: .proseDebrief)
@@ -82,6 +86,11 @@ public struct CoachingResult: Codable, Equatable, Sendable {
             throw DecodingError.dataCorruptedError(
                 forKey: .scores, in: c,
                 debugDescription: "score \(bad.key)=\(bad.value) is outside the rubric's 1-5 band")
+        }
+        for (key, text) in [(CodingKeys.proseDebrief, proseDebrief), (.advancementRationale, advancementRationale)]
+        where ["", "placeholder"].contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            throw DecodingError.dataCorruptedError(
+                forKey: key, in: c, debugDescription: "\(key.stringValue) is empty or a placeholder")
         }
     }
 }

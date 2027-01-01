@@ -7,6 +7,11 @@ import Store
 /// columns using Highlight, which Store cannot import.
 public enum SessionMarkdown {
     public static func render(_ detail: SessionDetail) -> String {
+        beforeTranscript(detail) + transcript(detail)
+    }
+
+    /// Everything down to and including the transcript's heading.
+    static func beforeTranscript(_ detail: SessionDetail) -> String {
         let s = detail.session
         var out = "# \(detail.company.name) — \(s.roundType.displayName)\n\n"
 
@@ -49,11 +54,11 @@ public enum SessionMarkdown {
             }
         }
 
-        out += "## Transcript\n\n"
-        for seg in detail.segments {
-            out += "[\(formatTimestamp(seg.tStart))] \(seg.speaker.rawValue): \(seg.text)\n"
-        }
-        return out
+        return out + "## Transcript\n\n"
+    }
+
+    static func transcript(_ detail: SessionDetail) -> String {
+        detail.segments.map { "[\(formatTimestamp($0.tStart))] \($0.speaker.rawValue): \($0.text)\n" }.joined()
     }
 
     private static func utc(_ date: Date, _ format: String) -> String {

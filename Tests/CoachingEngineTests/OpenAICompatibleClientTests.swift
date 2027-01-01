@@ -171,6 +171,15 @@ final class OpenAICompatibleClientTests: XCTestCase {
                       "the appendix says 2-5 action items; the example must model that")
     }
 
+    /// A model copies the example's field order, so it has to match the order the schema uses.
+    func testFormatAppendixExampleUsesTheSchemasFieldOrder() throws {
+        let example = Self.exampleObjectJSON
+        let found = try AnthropicClient.fieldOrder.map { try XCTUnwrap(example.range(of: "\"\($0)\":")?.lowerBound, $0) }
+        XCTAssertEqual(found, found.sorted(), example)
+        let object = try JSONSerialization.jsonObject(with: Data(example.utf8)) as? [String: Any]
+        XCTAssertEqual(Set(try XCTUnwrap(object).keys), Set(AnthropicClient.fieldOrder))
+    }
+
     func testCandidateObjectsEdgeCases() {
         // Unclosed think tag: the tag isn't stripped, so a brace fragment inside
         // the un-terminated reasoning can still be extracted here (accepted

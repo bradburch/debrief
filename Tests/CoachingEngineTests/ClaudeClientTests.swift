@@ -155,6 +155,68 @@ final class ClaudeClientTests: XCTestCase {
         _ = try await client.generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
     }
 
+    /// The model writes fields in the order the request lists them, so evidence must come before
+    /// scores and scores before the verdict — in the raw bytes, which parsing would hide. Apart
+    /// from order, the request must be what the plain dictionary would have sent.
+    func testSchemaIsSentEvidenceFirstAndOtherwiseUnchanged() async throws {
+        for (model, effort) in [("claude-opus-5-6", "high"), ("claude-haiku-4-5-20251001", nil)] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [MockURLProtocol.self]
+            let client = AnthropicClient(apiKey: "k", model: model, session: URLSession(configuration: config))
+            nonisolated(unsafe) var sent = Data()
+            MockURLProtocol.handler = { sent = $0.bodyData(); return (200, self.envelope(text: Self.goodPayload)) }
+            _ = try await client.generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+
+            var outputConfig: [String: Any] = ["format": ["type": "json_schema",
+                                                          "schema": AnthropicClient.outputSchema(dimensions: Self.dims)]]
+            outputConfig["effort"] = effort
+            let unordered: [String: Any] = [
+                "model": model, "max_tokens": 16000, "thinking": client.thinkingParam, "system": "s",
+                "messages": [["role": "user", "content": "u"]], "output_config": outputConfig,
+            ]
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: sent) as? NSDictionary, unordered as NSDictionary, model)
+
+            let raw = String(decoding: sent, as: UTF8.self)
+            func positions(_ keys: [String]) throws -> [String.Index] {
+                try keys.map { try XCTUnwrap(raw.range(of: "\"\($0)\":{\"")?.lowerBound, $0) }
+            }
+            for keys in [["highlights", "process_notes", "scores", "advancement_rationale", "advancement",
+                          "weakness_tags", "action_items", "prose_debrief"], Self.dims] {
+                let found = try positions(keys)
+                XCTAssertEqual(found, found.sorted(), "\(keys) sent out of order: \(raw)")
+            }
+            XCTAssertEqual(raw.components(separatedBy: #"{"t":{"type":"string"},"note":{"type":"string"}}"#).count - 1, 2)
+        }
+    }
+
+    /// Dimension keys come from user-editable markdown, and the schema text is built by hand.
+    func testSchemaJSONStaysValidForAwkwardKeys() throws {
+        let dims = ["quo\"te", "back\\slash}", "new\nline", "properties", "items", "required", "étape"]
+        let schema = AnthropicClient.outputSchema(dimensions: dims)
+        for order in [AnthropicClient.fieldOrder, ["scores"]] {  // a field left out of the order is still sent
+            let text = try AnthropicClient.schemaJSON(schema, order: order)
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary, schema as NSDictionary)
+        }
+        XCTAssertEqual(Set(AnthropicClient.fieldOrder), Set((schema["properties"] as! [String: Any]).keys))
+    }
+
+    func testEmptyOrPlaceholderProseIsRejected() async throws {
+        for field in ["Good interview.", "Recovered well after the hint."] {
+            for filler in ["", " \\n ", "placeholder", " Placeholder "] {
+                let payload = Self.goodPayload.replacingOccurrences(of: field, with: filler)
+                MockURLProtocol.handler = { _ in (200, self.envelope(text: payload)) }
+                do {
+                    _ = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+                    XCTFail("accepted \(payload)")
+                } catch is DecodingError {} catch { XCTFail("\(error)") }
+                // The local-model and CLI clients share this decoder.
+                XCTAssertThrowsError(try OpenAICompatibleClient.decodeCoaching(from: payload, dimensions: Self.dims)) {
+                    XCTAssertEqual($0 as? ClaudeError, .emptyResponse)
+                }
+            }
+        }
+    }
+
     func testThinkingConfigMatchesModelCapability() async throws {
         func thinking(forModel model: String) async throws -> [String: Any] {
             let config = URLSessionConfiguration.ephemeral
