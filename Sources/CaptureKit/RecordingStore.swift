@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 public struct RecordingManifest: Codable, Equatable, Sendable {
@@ -46,6 +47,43 @@ public enum RecordingStore {
         return files
             .filter { $0.lastPathComponent.hasPrefix("\(prefix)-") && $0.pathExtension == "wav" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// When each of one stream's chunks begins, in seconds from the start of that stream: the
+    /// real lengths of the chunks before it, added up.
+    ///
+    /// Never `index * nominalDuration`. A chunk rolls on the first buffer that *reaches* the
+    /// nominal length, so how far it overshoots depends on the stream's buffer size: a mic
+    /// running at 16 kHz closes every chunk at 30.208s, and in a 100-minute call that stamped
+    /// "You" 42s early — enough to put an answer before its question.
+    ///
+    /// `nominalDuration` stands in for a chunk whose length is unknowable: one missing from
+    /// the numbering, or one that reads as empty or not at all. Only a full chunk is ever
+    /// followed by another, so nominal is the right guess for it. (The one chunk that normally
+    /// does read as empty is the last before a crash, whose header was never finished, and
+    /// nothing comes after that one to be displaced.)
+    public static func chunkStartTimes(_ chunks: [URL], nominalDuration: TimeInterval) -> [TimeInterval] {
+        var start: TimeInterval = 0
+        var nextIndex = 0
+        return chunks.map { url in
+            let index = chunkIndex(url) ?? nextIndex
+            start += Double(max(0, index - nextIndex)) * nominalDuration
+            defer {
+                start += duration(ofChunk: url) ?? nominalDuration
+                nextIndex = index + 1
+            }
+            return start
+        }
+    }
+
+    /// The number in `mic-0042.wav`.
+    private static func chunkIndex(_ url: URL) -> Int? {
+        url.deletingPathExtension().lastPathComponent.split(separator: "-").last.flatMap { Int($0) }
+    }
+
+    private static func duration(ofChunk url: URL) -> TimeInterval? {
+        guard let file = try? AVAudioFile(forReading: url), file.length > 0 else { return nil }
+        return Double(file.length) / file.fileFormat.sampleRate
     }
 
     public static func unfinalizedSessions(root: URL = recordingsRoot()) -> [URL] {

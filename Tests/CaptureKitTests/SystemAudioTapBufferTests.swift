@@ -190,4 +190,33 @@ final class SystemAudioTapBufferTests: XCTestCase {
         // ~1s still missing, so ~1s of silence — not 2s.
         XCTAssertEqual(try writtenSeconds(writer, dir), 1.0, accuracy: 0.1)
     }
+
+    /// Delivered audio and padded gaps together must add up to the wall clock to within one
+    /// buffer. Small buffers used to be written slightly long while being counted at their
+    /// true length here, so the padding never saw the drift and the track ran ahead of the mic.
+    func testDeliveredAudioAndPaddedGapsAddUpToTheWallClock() throws {
+        let (recorder, writer, dir) = try makeRecorder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func deliver(seconds: Double) throws {
+            for _ in 0..<Int(seconds * 48_000 / 512) {
+                let buffer = AVAudioPCMBuffer(pcmFormat: tapFormat, frameCapacity: 512)!
+                buffer.frameLength = 512
+                for i in 0..<1_024 { buffer.floatChannelData![0][i] = 0.25 }
+                try writer.append(buffer)
+                recorder.framesWritten += 512
+            }
+        }
+
+        // 5s idle, 20s of audio, 7s idle, 20s of audio, 3s idle: 55s on the clock.
+        recorder.captureStart = CFAbsoluteTimeGetCurrent() - 5
+        recorder.padSilenceToNow(format: tapFormat)
+        try deliver(seconds: 20)
+        recorder.captureStart = CFAbsoluteTimeGetCurrent() - 32
+        recorder.padSilenceToNow(format: tapFormat)
+        try deliver(seconds: 20)
+        recorder.captureStart = CFAbsoluteTimeGetCurrent() - 55
+        recorder.padSilenceToNow(format: tapFormat)
+
+        XCTAssertEqual(try writtenSeconds(writer, dir), 55, accuracy: 512 / 48_000 + 0.005)
+    }
 }

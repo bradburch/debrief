@@ -825,15 +825,17 @@ public final class RecordingCoordinator: ObservableObject {
         }
     }
 
-    /// Build one stream's transcript, offsetting each chunk's segment times by its
-    /// position. Reuses the accurate result the live loop already cached; only
+    /// Build one stream's transcript, moving each chunk's segments to where that chunk
+    /// really begins (`RecordingStore.chunkStartTimes`, read from the files, so a live stop
+    /// and a recovery agree). Reuses the accurate result the live loop already cached; only
     /// transcribes chunks not yet cached (the final partial chunk, an un-polled tail,
-    /// or — on crash recovery — every chunk, since a fresh process has no cache).
+    /// or — on crash recovery — every chunk, since a fresh process has no cache). Cached
+    /// times are relative to their own chunk, so they take the same offset.
     private func transcribeStream(chunks: [URL], cache: [String: [TimedText]],
                                   jobId: UUID) async -> [TimedText] {
         var all: [TimedText] = []
-        for (index, url) in chunks.enumerated() {
-            let offset = Double(index) * chunkDuration
+        let offsets = RecordingStore.chunkStartTimes(chunks, nominalDuration: chunkDuration)
+        for (url, offset) in zip(chunks, offsets) {
             let segments: [TimedText]
             if let cached = cache[url.lastPathComponent] {
                 segments = cached

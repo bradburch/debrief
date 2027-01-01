@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 @testable import CaptureKit
 
 final class RecordingStoreTests: XCTestCase {
@@ -23,6 +24,59 @@ final class RecordingStoreTests: XCTestCase {
         }
         let mics = RecordingStore.chunkURLs(in: dir, prefix: "mic")
         XCTAssertEqual(mics.map(\.lastPathComponent), ["mic-0000.wav", "mic-0001.wav", "mic-0002.wav"])
+    }
+
+    // MARK: - Chunk start times
+
+    /// Closed chunks of the given lengths, numbered from zero.
+    private func writeChunks(seconds: [Double], in dir: URL) throws {
+        for (i, seconds) in seconds.enumerated() {
+            let url = dir.appendingPathComponent(String(format: "mic-%04d.wav", i))
+            let file = try AVAudioFile(forWriting: url, settings: CaptureAudio.wavSettings,
+                                       commonFormat: .pcmFormatInt16, interleaved: true)
+            let frames = AVAudioFrameCount(seconds * 16_000)
+            guard frames > 0 else { continue }
+            let buf = AVAudioPCMBuffer(pcmFormat: CaptureAudio.format, frameCapacity: frames)!
+            buf.frameLength = frames
+            try file.write(from: buf)
+        }
+    }
+
+    private func startTimes(in dir: URL) -> [TimeInterval] {
+        RecordingStore.chunkStartTimes(RecordingStore.chunkURLs(in: dir, prefix: "mic"), nominalDuration: 3)
+    }
+
+    private func assertEqual(_ got: [TimeInterval], _ want: [TimeInterval], line: UInt = #line) {
+        XCTAssertEqual(got.count, want.count, line: line)
+        for (g, w) in zip(got, want) { XCTAssertEqual(g, w, accuracy: 0.0001, "\(got)", line: line) }
+    }
+
+    func testChunkStartTimesAddUpRealLengths() throws {
+        let dir = try RecordingStore.createSessionDirectory(root: root)
+        try writeChunks(seconds: [3.25, 3.1, 3, 0.5], in: dir)
+        assertEqual(startTimes(in: dir), [0, 3.25, 6.35, 9.35])
+        XCTAssertEqual(RecordingStore.chunkStartTimes([], nominalDuration: 3), [])
+    }
+
+    /// A chunk whose length can't be known still took up time, and everything after it would
+    /// move early if it counted for nothing.
+    func testChunksOfUnknowableLengthCountAsNominal() throws {
+        let missing = try RecordingStore.createSessionDirectory(root: root)
+        try writeChunks(seconds: [3.25, 3.25, 3.25, 3.25, 1], in: missing)
+        for name in ["mic-0001.wav", "mic-0002.wav"] {
+            try FileManager.default.removeItem(at: missing.appendingPathComponent(name))
+        }
+        assertEqual(startTimes(in: missing), [0, 9.25, 12.5])
+
+        let first = try RecordingStore.createSessionDirectory(root: root)
+        try writeChunks(seconds: [3.25, 3.25], in: first)
+        try FileManager.default.removeItem(at: first.appendingPathComponent("mic-0000.wav"))
+        assertEqual(startTimes(in: first), [3])
+
+        let damaged = try RecordingStore.createSessionDirectory(root: root)
+        try writeChunks(seconds: [3.25, 0, 3.25, 1], in: damaged)                         // no frames
+        try Data("not audio".utf8).write(to: damaged.appendingPathComponent("mic-0002.wav"))
+        assertEqual(startTimes(in: damaged), [0, 3.25, 6.25, 9.25])
     }
 
     /// What may be deleted along with a session: its own finished recording and nothing else.

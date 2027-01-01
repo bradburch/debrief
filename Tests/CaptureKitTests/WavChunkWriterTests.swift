@@ -85,4 +85,149 @@ final class WavChunkWriterTests: XCTestCase {
         }
         XCTAssertTrue(sawNonZero, "resampled chunk is entirely silent — signal was lost")
     }
+
+    // MARK: - Frame accounting across buffers
+    //
+    // Capture arrives in small buffers whose length rarely divides into the output rate: a
+    // 512-frame tap buffer is 170.67 frames at 16 kHz. Resampled on its own, each one rounds
+    // up, and the track runs long by a fraction that grows with the call — 12s in 100 minutes.
+
+    private func makeWriter(chunkDuration: TimeInterval = 600) throws -> (WavChunkWriter, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (try WavChunkWriter(directory: dir, prefix: "sys", chunkDuration: chunkDuration), dir)
+    }
+
+    /// A 440 Hz tone, continuous across calls through `phase`. The tap's real shape by default.
+    private func tone(frames: Int, rate: Double, phase: inout Double, channels: AVAudioChannelCount = 2,
+                      interleaved: Bool = true) -> AVAudioPCMBuffer {
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate,
+                                channels: channels, interleaved: interleaved)!
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frames))!
+        buf.frameLength = AVAudioFrameCount(frames)
+        let data = buf.floatChannelData!
+        for i in 0..<frames {
+            let v = Float(0.3 * sin(phase))
+            phase += 2 * .pi * 440 / rate
+            for c in 0..<Int(channels) {
+                if interleaved { data[0][i * Int(channels) + c] = v } else { data[c][i] = v }
+            }
+        }
+        return buf
+    }
+
+    /// Reads to the end in a loop: one `read(into:)` may return short, at a multiple of 4096
+    /// frames, which hides exactly the error these tests look for.
+    private func samples(_ urls: [URL]) throws -> [Int16] {
+        var all: [Int16] = []
+        for url in urls {
+            let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true)
+            let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_096)!
+            let start = all.count
+            while file.framePosition < file.length {
+                try file.read(into: buf)
+                all.append(contentsOf: UnsafeBufferPointer(start: buf.int16ChannelData![0],
+                                                           count: Int(buf.frameLength)))
+            }
+            XCTAssertEqual(all.count - start, Int(file.length), "could not read all of \(url.lastPathComponent)")
+        }
+        return all
+    }
+
+    private func assertExactLength(rate: Double, frames: Int, buffers: Int,
+                                   channels: AVAudioChannelCount = 2, interleaved: Bool = true,
+                                   line: UInt = #line) throws {
+        let (writer, dir) = try makeWriter()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var phase = 0.0
+        for _ in 0..<buffers {
+            try writer.append(tone(frames: frames, rate: rate, phase: &phase,
+                                   channels: channels, interleaved: interleaved))
+        }
+        try writer.finish()
+        XCTAssertEqual(Double(try samples(writer.completedChunks).count),
+                       Double(frames * buffers) * 16_000 / rate, accuracy: 1,
+                       "\(buffers) buffers of \(frames) at \(rate) Hz", line: line)
+    }
+
+    func testManySmallBuffersProduceExactlyTheCapturedDuration() throws {
+        try assertExactLength(rate: 48_000, frames: 512, buffers: 3_000)   // the tap: 32s
+        try assertExactLength(rate: 44_100, frames: 512, buffers: 3_000)
+        try assertExactLength(rate: 24_000, frames: 4_096, buffers: 120,   // a Bluetooth mic
+                              channels: 1, interleaved: false)
+    }
+
+    /// Nothing may be lost or repeated where one buffer meets the next, nor at the end, where
+    /// the resampler is still holding the last few frames. Compared against the ideal tone
+    /// sample by sample, so a file of the right length with a dropped tail still fails.
+    func testResampledAudioIsContinuousThroughToTheLastFrame() throws {
+        let (writer, dir) = try makeWriter(chunkDuration: 1)   // rolls mid-tone, twice
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var phase = 0.0
+        for _ in 0..<225 { try writer.append(tone(frames: 512, rate: 48_000, phase: &phase)) }   // 2.4s
+        let beforeFinish = try samples(writer.completedChunks).count
+        try writer.finish()
+
+        XCTAssertEqual(writer.completedChunks.count, 3)
+        XCTAssertGreaterThanOrEqual(beforeFinish, 32_000)
+        let got = try samples(writer.completedChunks)
+        XCTAssertEqual(got.count, 38_400, accuracy: 1)
+        // The very ends are the filter's edge: the tone starts and stops dead there.
+        let worst = (20..<got.count - 20).map { i in
+            abs(Double(got[i]) / 32_768 - 0.3 * sin(2 * .pi * 440 * Double(i) / 16_000))
+        }.max()!
+        XCTAssertLessThan(worst, 0.01, "the track jumps, repeats or drifts somewhere")
+        let tailRMS = (got.suffix(36).map { pow(Double($0) / 32_768, 2) }.reduce(0, +) / 36).squareRoot()
+        XCTAssertGreaterThan(tailRMS, 0.1, "the end of the recording is missing")
+    }
+
+    /// The input rate can change under a writer. What the old converter was still holding
+    /// belongs before the new audio, and no frames may go missing at the seam.
+    func testARateChangeMidStreamLosesNothing() throws {
+        let (writer, dir) = try makeWriter()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var phase = 0.0
+        for _ in 0..<300 { try writer.append(tone(frames: 512, rate: 48_000, phase: &phase)) }
+        for _ in 0..<300 { try writer.append(tone(frames: 512, rate: 44_100, phase: &phase)) }
+        for _ in 0..<10 { try writer.append(makeBuffer(seconds: 0.1)) }
+        try writer.finish()
+
+        let expected = 300 * 512 * 16_000 / 48_000.0 + 300 * 512 * 16_000 / 44_100.0 + 16_000
+        XCTAssertEqual(Double(try samples(writer.completedChunks).count), expected, accuracy: 3)
+    }
+
+    /// Stopping exactly as a chunk rolls, with nothing left in the resampler, must not leave
+    /// an empty chunk behind for the transcriber to open.
+    func testStoppingOnAChunkBoundaryAddsNoEmptyChunk() throws {
+        let (writer, dir) = try makeWriter(chunkDuration: 1)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try writer.append(makeBuffer(seconds: 1))
+        try writer.finish()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["sys-0000.wav"])
+    }
+
+    /// `stop()` can be reached twice, and a writer that never heard anything is finished too.
+    /// A buffer that lands just after the stop (MicRecorder's known race) is kept, not fed to
+    /// a resampler that has already been told the stream ended.
+    func testFinishingTwiceOrEmptyAddsNothingAndALateBufferIsKept() throws {
+        let (empty, emptyDir) = try makeWriter()
+        defer { try? FileManager.default.removeItem(at: emptyDir) }
+        try empty.finish()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: emptyDir.path), [])
+
+        let (writer, dir) = try makeWriter()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var phase = 0.0
+        for _ in 0..<10 { try writer.append(tone(frames: 512, rate: 48_000, phase: &phase)) }
+        try writer.finish()
+        let once = try samples(writer.completedChunks).count
+        try writer.finish()
+        XCTAssertEqual(writer.completedChunks.count, 1)
+        XCTAssertEqual(try samples(writer.completedChunks).count, once)
+
+        for _ in 0..<10 { try writer.append(tone(frames: 512, rate: 48_000, phase: &phase)) }
+        try writer.finish()
+        XCTAssertEqual(writer.completedChunks.count, 2)
+        XCTAssertEqual(try samples(writer.completedChunks).count, once * 2)
+    }
 }

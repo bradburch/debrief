@@ -52,6 +52,27 @@ final class FakeRecorder: StreamRecorder, @unchecked Sendable {
     }
 }
 
+/// Writes buffers of exactly the lengths it is given, so a test can choose by how much each
+/// chunk overshoots. `tail` is written at `stop()`, as the last partial chunk.
+final class SteppedRecorder: StreamRecorder, @unchecked Sendable {
+    var onLevel: (@Sendable (Float) -> Void)?
+    private let writer: WavChunkWriter?
+    private let buffers: [Double]
+    private let tail: Double
+    init(writer: WavChunkWriter?, buffers: [Double], tail: Double) {
+        self.writer = writer; self.buffers = buffers; self.tail = tail
+    }
+    func start() async throws { try buffers.forEach(write) }
+    func stop() async throws { try write(tail); try writer?.finish() }
+
+    private func write(_ seconds: Double) throws {
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(seconds * 16_000))!
+        buf.frameLength = buf.frameCapacity
+        try writer?.append(buf)
+    }
+}
+
 /// Counts `stop()` calls across the recorders one test builds, so it can assert that a start
 /// which failed part-way did not leave a live one behind.
 final class StopSpy: @unchecked Sendable {
@@ -308,6 +329,55 @@ final class RecordingCoordinatorTests: XCTestCase {
         let detail = try XCTUnwrap(db.sessionDetail(id: id))
         let youStarts = detail.segments.filter { $0.speaker == .you }.map(\.tStart).sorted()
         XCTAssertEqual(youStarts, [1.0, 2.0])
+    }
+
+    /// Real chunks are not `chunkDuration` long: each rolls on the first buffer that reaches
+    /// it, so the two streams overshoot by different amounts and, offset by index, drift apart
+    /// until an answer lands before its question. Both ways into a finalize — a live stop with
+    /// most chunks already cached, and a recovery with nothing but the files — must place every
+    /// chunk where its audio really was.
+    func testChunkOffsetsFollowRealChunkLengthsOnBothPaths() async throws {
+        let root = try makeRoot()
+        let db = try AppDatabase.inMemory()
+        func coordinator() throws -> RecordingCoordinator {
+            let prompts = PromptStore(directory: FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString))
+            try prompts.ensureDefaults()
+            return RecordingCoordinator(
+                db: db, coaching: CoachingService(db: db, prompts: prompts, llm: OKStubLLM()),
+                transcriber: FakeTranscriber(textForChunk: "final"),
+                // Against 2.5s chunks: 1.5s buffers roll at 3.0s, 2.6s buffers at 2.6s.
+                makeMicRecorder: { SteppedRecorder(writer: $0, buffers: Array(repeating: 1.5, count: 6), tail: 0.7) },
+                makeSystemRecorder: { SteppedRecorder(writer: $0, buffers: Array(repeating: 2.6, count: 3), tail: 0.5) },
+                recordingsRoot: root, chunkDuration: 2.5, deleteAudioOnSuccess: false)
+        }
+        func starts(_ id: Int64, _ speaker: Speaker) throws -> [Double] {
+            try XCTUnwrap(db.sessionDetail(id: id)).segments.filter { $0.speaker == speaker }.map(\.tStart)
+        }
+        func assertStarts(_ id: Int64, _ path: String) throws {
+            for (speaker, want) in [(Speaker.you, [1.0, 4.0, 7.0, 10.0]), (.them, [1.0, 3.6, 6.2, 8.8])] {
+                let got = try starts(id, speaker)
+                XCTAssertEqual(got.count, want.count, "\(path): \(got)")
+                for (g, w) in zip(got, want) { XCTAssertEqual(g, w, accuracy: 0.001, "\(path): \(got)") }
+            }
+        }
+
+        let live = try coordinator()
+        await live.startRecording()
+        await live.transcribeNewChunks()   // caches the full chunks; the tails are left to finalize
+        let liveResult = await live.stopAndAwait(metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        try assertStarts(try XCTUnwrap(liveResult), "live stop")
+
+        // The same files as a crash would leave them: no session, no cache.
+        let kept = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first)
+        let orphan = root.appendingPathComponent(UUID().uuidString, isDirectory: false)
+        try FileManager.default.copyItem(at: kept, to: orphan)
+        try RecordingStore.writeManifest(.init(startedAt: Date(), finalized: false), in: orphan)
+        let recovery = try coordinator()
+        let job = try XCTUnwrap(recovery.finalizeFromDisk(
+            dir: orphan, startedAt: Date(), metadata: .init(company: "Acme", roundType: .behavioral, notes: "")))
+        let recovered = await recovery.awaitFinalize(job)
+        try assertStarts(try XCTUnwrap(recovered), "recovery")
     }
 
     /// Live sessions must record the exact wall-clock duration, not
