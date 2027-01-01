@@ -240,7 +240,8 @@ public struct PromptStore: Sendable {
         } else {
             let lines = counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }
                 .map { "- \($0.key) (x\($0.value))" }.joined(separator: "\n")
-            history = "## Prior session history\n\nRecurring weakness tags from this candidate's recent interviews:\n\(lines)"
+            history = "## Prior session history\n\nWeakness tags from this candidate's recent earlier interviews. "
+                + "(xN) is how many of those interviews carried the tag; it is not a streak.\n\(lines)"
         }
         var sections = overlay.isEmpty ? [base, history] : [base, overlay, history]
         let trimmed = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)

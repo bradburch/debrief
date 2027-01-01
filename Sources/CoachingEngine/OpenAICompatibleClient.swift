@@ -29,6 +29,7 @@ public struct OpenAICompatibleClient: CoachingLLM {
     /// These servers can't be trusted with a JSON schema, so the same contract
     /// AnthropicClient enforces via `outputSchema(dimensions:)` is enforced here as prose.
     /// Both are built from the same `dimensions` argument — if you change one, change both.
+    /// The example's fields are in `AnthropicClient.fieldOrder`, since a model copies its order.
     static func formatAppendix(dimensions: [String]) -> String {
         // Illustrative values only: vary them so a model that copies the example rather
         // than reading the transcript produces an obviously-wrong flat profile.
@@ -44,14 +45,14 @@ public struct OpenAICompatibleClient: CoachingLLM {
         Example shape (values are illustrative, not defaults to copy):
 
         {
-          "prose_debrief": "\(exampleProse)",
-          "scores": {\(exampleScores)},
-          "advancement": "lean_no",
-          "advancement_rationale": "The one thing that decided it.",
-          "weakness_tags": ["rambling_intro"],
           "highlights": [{"t": "00:03:11", "note": "Buried the result under three minutes of setup"}, {"t": "00:14:32", "note": "Strong recovery after the hint — do this again"}, {"t": "00:28:40", "note": "Asked what the team measures, unprompted"}],
+          "process_notes": [{"t": "00:41:05", "note": "Two more rounds; system design next, then a panel. Decision by Friday."}],
+          "scores": {\(exampleScores)},
+          "advancement_rationale": "The one thing that decided it.",
+          "advancement": "lean_no",
+          "weakness_tags": ["rambling_intro"],
           "action_items": ["Prep a 90-second intro", "Bring one quantified result per story"],
-          "process_notes": [{"t": "00:41:05", "note": "Two more rounds; system design next, then a panel. Decision by Friday."}]
+          "prose_debrief": "\(exampleProse)"
         }
 
         Rules:

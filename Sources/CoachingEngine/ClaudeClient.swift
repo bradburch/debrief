@@ -149,11 +149,41 @@ public struct AnthropicClient: CoachingLLM {
 
     /// Opus 5.6, Sonnet 5.6 and Haiku 5.5 default to effort `medium` (Fable 5.2 is `high`), so
     /// pin it or the "best quality" default silently coaches shallower. Haiku 4.5 rejects `effort`.
-    func outputConfig(dimensions: [String]) -> [String: Any] {
-        var config: [String: Any] = ["format": ["type": "json_schema",
-                                                "schema": Self.outputSchema(dimensions: dimensions)]]
-        if !model.hasPrefix("claude-haiku-4") { config["effort"] = "high" }
-        return config
+    /// JSON text rather than a dictionary, because the schema's property order has to survive.
+    func outputConfig(dimensions: [String]) throws -> String {
+        let schema = try Self.schemaJSON(Self.outputSchema(dimensions: dimensions), order: Self.fieldOrder)
+        let effort = model.hasPrefix("claude-haiku-4") ? "" : #","effort":"high""#
+        return #"{"format":{"type":"json_schema","schema":\#(schema)}\#(effort)}"#
+    }
+
+    /// The order a debrief is written in: evidence, then scores, then the verdict they lead to.
+    /// The Messages API emits required properties in the order the schema's `properties` lists
+    /// them, and a Swift dictionary lists them at random, so the verdict could be written before
+    /// any of the reasoning for it. `OpenAICompatibleClient.formatAppendix` shows the same order.
+    static let fieldOrder = ["highlights", "process_notes", "scores", "advancement_rationale",
+                             "advancement", "weakness_tags", "action_items", "prose_debrief"]
+
+    /// `schema` as JSON text with every `properties` object in a fixed order: `order` at the top
+    /// level, and the schema's own `required` list below it (the round's dimensions; `t`, `note`).
+    /// A property missing from the order goes last instead of being left out.
+    static func schemaJSON(_ schema: [String: Any], order: [String]? = nil) throws -> String {
+        let order = order ?? schema["required"] as? [String] ?? []
+        func rank(_ name: String) -> Int { order.firstIndex(of: name) ?? order.count }
+        func text(_ value: Any) throws -> String {
+            String(decoding: try JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed),
+                   as: UTF8.self)
+        }
+        func object(_ names: [String], _ member: (String) throws -> String) throws -> String {
+            "{" + (try names.map { "\(try text($0)):\(try member($0))" }).joined(separator: ",") + "}"
+        }
+        return try object(schema.keys.sorted()) { key in
+            if key == "properties", let properties = schema[key] as? [String: [String: Any]] {
+                let names = properties.keys.sorted { (rank($0), $0) < (rank($1), $1) }
+                return try object(names) { try schemaJSON(properties[$0]!) }
+            }
+            if let items = schema[key] as? [String: Any] { return try schemaJSON(items) }
+            return try text(schema[key]!)
+        }
     }
 
     /// JSON schema for structured outputs: guarantees the response text is a single
@@ -226,13 +256,13 @@ public struct AnthropicClient: CoachingLLM {
             "thinking": thinkingParam,
             "system": systemPrompt,
             "messages": [["role": "user", "content": userMessage]],
-            "output_config": outputConfig(dimensions: dimensions),
         ]
+        let outputConfig = try outputConfig(dimensions: dimensions)
         let text: String
-        do { text = try await send(body, json: true) } catch ClaudeError.schemaEnforcementFailed {
+        do { text = try await send(body, outputConfig: outputConfig) } catch ClaudeError.schemaEnforcementFailed {
             // The request is valid, so a resend can succeed — but each attempt bills, so only
             // one. A second failure leaves the session retryable, like any other failed debrief.
-            text = try await send(body, json: true)
+            text = try await send(body, outputConfig: outputConfig)
         }
         return try JSONDecoder().decode(CoachingResult.self, from: Data(text.utf8))
     }
@@ -244,20 +274,25 @@ public struct AnthropicClient: CoachingLLM {
             "thinking": thinkingParam,
             "system": system,
             "messages": messages.map { ["role": $0.role.rawValue, "content": $0.content] },
-        ], json: false)
+        ])
     }
 
     /// POSTs a Messages API body and returns one non-empty text block: the last for schema
-    /// (`json`) requests, because on Claude 5.6 an earlier block can hold unfinished JSON; the
-    /// first for chat.
-    func send(_ body: [String: Any], json: Bool) async throws -> String {
+    /// requests (those with an `outputConfig`, which is JSON text), because on Claude 5.6 an
+    /// earlier block can hold unfinished JSON; the first for chat.
+    func send(_ body: [String: Any], outputConfig: String? = nil) async throws -> String {
         var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 300
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        var payload = try JSONSerialization.data(withJSONObject: body)
+        if let outputConfig {
+            payload.removeLast()  // the closing brace: `body` always has members, so a comma follows
+            payload.append(Data(",\"output_config\":\(outputConfig)}".utf8))
+        }
+        request.httpBody = payload
 
         let started = Date()
         let (data, response) = try await session.data(for: request)
@@ -276,7 +311,7 @@ public struct AnthropicClient: CoachingLLM {
         }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         let texts = envelope.content.filter { $0.type == "text" }.compactMap(\.text).filter { !$0.isEmpty }
-        let text = json ? texts.last : texts.first
+        let text = outputConfig != nil ? texts.last : texts.first
         // Before the refusal/truncation throws, so a clipped or refused call still reports
         // what it billed.
         onResponse?(ResponseMeta(
