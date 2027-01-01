@@ -158,6 +158,16 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertTrue(offered.isDisjoint(with: AppEnvironment.supersededModels.keys))
     }
 
+    func testTranscriptionModelDefaultsToSmallAndHonoursTheSetting() {
+        let d = UserDefaults(suiteName: "transcription-model-tests")!
+        defer { d.removePersistentDomain(forName: "transcription-model-tests") }
+        XCTAssertEqual(AppEnvironment.resolveTranscriptionModel(in: d), .accurate)
+        d.set(WhisperModel.large.rawValue, forKey: "transcriptionModel")
+        XCTAssertEqual(AppEnvironment.resolveTranscriptionModel(in: d), .large)
+        d.set("no-such-model", forKey: "transcriptionModel")
+        XCTAssertEqual(AppEnvironment.resolveTranscriptionModel(in: d), .accurate)
+    }
+
     func testResolveLLMDispatchesOnProvider() {
         let d = UserDefaults.standard
         defer {

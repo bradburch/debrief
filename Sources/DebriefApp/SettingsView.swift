@@ -1,6 +1,7 @@
 import SwiftUI
 import CoachingEngine
 import CaptureKit
+import Transcriber
 import EventKit
 
 struct SettingsView: View {
@@ -9,6 +10,7 @@ struct SettingsView: View {
     @State private var saved = false
     @State private var saveError: String?
     @AppStorage("keepAudioAfterTranscription") private var keepAudio = false
+    @AppStorage("transcriptionModel") private var transcriptionModel = WhisperModel.accurate.rawValue
     @State private var confirmingRecoach = false
     @AppStorage("coachingModel") private var model = AnthropicClient.defaultModel
     @AppStorage("coachingProvider") private var provider = "anthropic"
@@ -134,6 +136,17 @@ struct SettingsView: View {
                 Text("Coaching model")
             } footer: {
                 footer(providerFooter)
+            }
+
+            Section {
+                Picker("Speech model", selection: $transcriptionModel) {
+                    Text("Small (English) — fast (default)").tag(WhisperModel.accurate.rawValue)
+                    Text("Large v3 Turbo (626 MB) — more accurate, slower").tag(WhisperModel.large.rawValue)
+                }
+            } header: {
+                Text("Transcription")
+            } footer: {
+                footer("Takes effect after relaunching Debrief. The larger model downloads once, at that launch.")
             }
 
             Section {
