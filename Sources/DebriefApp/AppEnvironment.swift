@@ -50,6 +50,18 @@ final class AppEnvironment: ObservableObject {
     /// cannot reliably present a sheet of its own — it opens the main window instead.
     @Published var planningCall: PlannedCallDraft?
 
+    /// The selectable round types, for every picker that is drawn from `env`. Cached because
+    /// listing them reads the prompts directory, which those views were doing in `body` — on
+    /// every redraw. Refreshed at launch, when a recording starts, after an edit in Settings →
+    /// Interview types, as a surface that offers the list appears, and whenever the app comes
+    /// to the front — which is where you are after adding a file to the folder by hand.
+    @Published private(set) var roundTypes: [RoundType] = []
+
+    func refreshRoundTypes() {
+        let current = prompts.availableRoundTypes()
+        if current != roundTypes { roundTypes = current }
+    }
+
     func refreshPlannedCalls() {
         plannedCalls = (try? db.plannedCalls()) ?? []
         refreshCompanies()
@@ -80,7 +92,9 @@ final class AppEnvironment: ObservableObject {
     /// can end at any time. Dropping the edit there would silently discard whatever was just
     /// typed, so the draft is re-inserted as a new plan instead: a duplicate row is trivially
     /// deletable, lost typing is not recoverable.
-    func savePlannedCall(_ draft: PlannedCallDraft) {
+    ///
+    /// Throws when the write fails, so the sheet can say so and stay open.
+    func savePlannedCall(_ draft: PlannedCallDraft) throws {
         var plan = draft.plannedCall
         plan.companyName = canonicalCompany(plan.companyName)
         do {
@@ -91,6 +105,7 @@ final class AppEnvironment: ObservableObject {
             }
         } catch {
             logger.error("could not save planned call: \(error.localizedDescription, privacy: .public)")
+            throw error
         }
         refreshPlannedCalls()
     }
@@ -144,7 +159,8 @@ final class AppEnvironment: ObservableObject {
         appliedPlannedCallId = nil
         if let raw = item.roundType {
             let candidate = RoundType(rawValue: raw)
-            if prompts.availableRoundTypes().contains(candidate) {
+            refreshRoundTypes()
+            if roundTypes.contains(candidate) {
                 recordRoundType = candidate
             }
         }
@@ -157,6 +173,7 @@ final class AppEnvironment: ObservableObject {
     /// from `availableRoundTypes()` in the sheet, so it is known to have an overlay — and
     /// keeping a stale one would silently grade the interview on the wrong rubric.
     func apply(_ plan: PlannedCall) {
+        refreshRoundTypes()   // the sheet may have offered a type newer than the cached list
         recordCompany = plan.companyName
         recordRoundType = plan.roundType
         recordNotes = Self.contextNotes(role: plan.role, notes: plan.notes)
@@ -214,10 +231,11 @@ final class AppEnvironment: ObservableObject {
     }
 
     /// Re-coaches every past session on the current rubric, publishing progress as it goes.
-    /// No-op if a run is already in flight.
+    /// No-op if either sweep is already in flight.
     func startRecoach() {
-        guard recoachTask == nil else { return }
+        guard !isSweeping else { return }
         recoachOutcome = nil
+        retryOutcome = nil
         recoachProgress = (0, 0)
         recoachTask = Task { [weak self] in
             guard let self else { return }
@@ -238,6 +256,29 @@ final class AppEnvironment: ObservableObject {
 
     func cancelRecoach() { recoachTask?.cancel() }
 
+    // "Retry pending debriefs", here for the same reason as the re-run above.
+    @Published private(set) var isRetryingPending = false
+    @Published private(set) var retryOutcome: RecoachOutcome?
+
+    /// Either sweep is running. They exclude each other: whichever reached a session second
+    /// would hit `coach()`'s claim, bail, and report it as handled.
+    var isSweeping: Bool { isRecoaching || isRetryingPending }
+
+    /// Retries every session still owed a debrief. No-op if either sweep is already in flight.
+    func startRetryPending() {
+        guard !isSweeping else { return }
+        isRetryingPending = true
+        retryOutcome = nil
+        Task {
+            let failed = await coaching.retryAllPending().count
+            retryOutcome = failed == 0
+                ? .init(text: "All caught up", symbol: "checkmark.circle.fill", isProblem: false)
+                : .init(text: "\(failed) failed — see the sessions list",
+                        symbol: "exclamationmark.triangle.fill", isProblem: true)
+            isRetryingPending = false
+        }
+    }
+
     /// Result of the last "Export all now" / folder-picked backfill run, surfaced in Settings.
     /// nil until a batch export has completed at least once.
     @Published var exportResult: String?
@@ -251,15 +292,15 @@ final class AppEnvironment: ObservableObject {
             let errors = coaching.exportAll(to: dir)
             await MainActor.run {
                 self.exportResult = errors.isEmpty
-                    ? "Export complete."
-                    : "Export finished with \(errors.count) error(s) — check the folder is writable."
+                    ? "Export complete"
+                    : "Export finished with \(errors.count) error\(errors.count == 1 ? "" : "s") — check the folder is writable"
             }
         }
     }
 
     static func outcome(total: Int, failed: Int, cancelled: Bool, completed: Int) -> RecoachOutcome {
         if total == 0 {
-            return .init(text: "No sessions with transcripts to re-coach.", symbol: "info.circle", isProblem: false)
+            return .init(text: "No sessions with transcripts to re-run", symbol: "info.circle", isProblem: false)
         }
         if cancelled {
             // Report failures too — the cancelled branch used to return first and hide them.
@@ -268,10 +309,10 @@ final class AppEnvironment: ObservableObject {
                          symbol: "stop.circle", isProblem: true)
         }
         if failed > 0 {
-            return .init(text: "\(total - failed) re-coached, \(failed) failed — see the sessions list.",
+            return .init(text: "\(total - failed) re-run, \(failed) failed — see the sessions list",
                          symbol: "exclamationmark.triangle.fill", isProblem: true)
         }
-        return .init(text: "Done — \(total) session\(total == 1 ? "" : "s") re-coached on the current rubric.",
+        return .init(text: "Done — \(total) session\(total == 1 ? "" : "s") re-run on the current rubric",
                      symbol: "checkmark.circle.fill", isProblem: false)
     }
 
@@ -354,6 +395,7 @@ final class AppEnvironment: ObservableObject {
     func startRecording() async {
         refreshUpcoming()
         refreshPlannedCalls()
+        refreshRoundTypes()
         alerts?.clear()
         await coordinator.startRecording()
     }
@@ -379,8 +421,10 @@ final class AppEnvironment: ObservableObject {
         self.alerts = alerts
         self.recordingsRoot = recordingsRoot
         // coordinator is a nested ObservableObject (a plain `let`, not @Published),
-        // so its own @Published changes (phase, micLevel, systemLevel, streamWarning)
-        // don't propagate to views observing AppEnvironment unless forwarded here.
+        // so its own @Published changes (phase, jobs, streamWarning) don't propagate to views
+        // observing AppEnvironment unless forwarded here. That makes every one of them a
+        // redraw of the whole app, so nothing that changes continuously may be @Published on
+        // the coordinator: the level meters are separate `StreamLevel` objects for that reason.
         coordinator.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         // A finished job may have consumed a recoverable directory (or failed and kept one),
         // and there is no longer a phase returning to .idle to hang that rescan off.
@@ -395,6 +439,8 @@ final class AppEnvironment: ObservableObject {
                 self?.refreshRecoverables()
                 self?.refreshCompanies()   // a finalize may have created a company
             }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.refreshRoundTypes() }.store(in: &cancellables)
         // Launch-time reclaim of debriefs whose process died mid-call. `running` is excluded
         // from every sweep, so without this they would never be retried. Safe here because
         // nothing in this process can be coaching yet.
@@ -403,8 +449,12 @@ final class AppEnvironment: ObservableObject {
         // plan for a call that was never recorded drops off every surface after 24h while
         // staying in the table — including the surface with its delete button.
         _ = try? db.purgeStalePlannedCalls()
+        finishPendingDeletions()
+        ClaudeCodeCLIClient.removeStaleScratch()
+        Self.upgradeStoredModels()
         refreshRecoverables()
         refreshPlannedCalls()
+        refreshRoundTypes()
         startTimers()
     }
 
@@ -446,6 +496,66 @@ final class AppEnvironment: ObservableObject {
         refreshRecoverables()
     }
 
+    /// Deletes sessions along with their kept audio and exported markdown. The rows go first
+    /// and stay gone: a file that can't be removed is logged, never a reason to keep a session
+    /// the user deleted.
+    func deleteSessions(_ ids: Set<Int64>) {
+        for id in ids {
+            let detail = try? db.sessionDetail(id: id)
+            do {
+                try db.deleteSession(id: id)
+            } catch {
+                logger.error("could not delete session \(id, privacy: .public): \(error, privacy: .public)")
+                continue
+            }
+            guard let detail else { continue }
+            deleteAudio(of: detail.session, id: id)
+            if let dir = coordinator.exportDirectory() {
+                do { try CoachingService.deleteExports(of: detail, in: dir) } catch {
+                    logger.error("could not delete export of session \(id, privacy: .public): \(error, privacy: .public)")
+                }
+            }
+        }
+        refreshCompanies()
+        // Deleting a row whose directory never reached `finalized: true` un-suppresses that
+        // directory in the recovery scan (see `refreshRecoverables`). Show it now, so the
+        // leftover audio is offered for discard rather than turning up at the next launch.
+        refreshRecoverables()
+    }
+
+    /// Removes the session's finalized recording directory. One still claimed by a finalize
+    /// job (its debrief is being written) is left alone until the queue drains, then removed.
+    /// Marked first either way, so a quit or a failed removal is finished at the next launch.
+    private func deleteAudio(of session: InterviewSession, id: Int64, afterFinalizes: Bool = false) {
+        let dirs = RecordingStore.finalizedDirectories(sessionId: id, startedAt: session.date, root: recordingsRoot)
+        for dir in dirs {
+            do { try RecordingStore.markForDeletion(dir) } catch {
+                logger.error("could not mark audio of session \(id, privacy: .public) for deletion: \(error, privacy: .public)")
+            }
+            if coordinator.activeDirs.contains(dir.lastPathComponent) {
+                guard !afterFinalizes else { continue }
+                Task {
+                    await coordinator.awaitAllFinalizes()
+                    deleteAudio(of: session, id: id, afterFinalizes: true)
+                }
+                continue
+            }
+            do { try RecordingStore.deleteMarkedSession(at: dir) } catch {
+                logger.error("could not delete audio of session \(id, privacy: .public): \(error, privacy: .public)")
+            }
+        }
+    }
+
+    /// Launch sweep: removes audio the user deleted that an earlier launch didn't finish
+    /// removing. Acts only on the marker `deleteAudio` left, never on a missing session row.
+    private func finishPendingDeletions() {
+        for dir in RecordingStore.directoriesPendingDeletion(root: recordingsRoot) {
+            do { try RecordingStore.deleteMarkedSession(at: dir) } catch {
+                logger.error("could not finish deleting \(dir.lastPathComponent, privacy: .public): \(error, privacy: .public)")
+            }
+        }
+    }
+
     // nonisolated so key resolution can run off the main thread; retained defensively —
     // the key is now a cheap SecretStore file read, no longer a Keychain call that
     // could block launch on an auth dialog (see SecretStore for why we left the Keychain).
@@ -454,8 +564,35 @@ final class AppEnvironment: ObservableObject {
             ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? ""
     }
 
+    /// Every model id Settings has offered and since dropped → the same tier's current id. A
+    /// stored id matching no picker tag renders the picker blank while still being sent.
+    nonisolated static let supersededModels = [
+        "claude-opus-4-8": "claude-opus-5-6",
+        "claude-opus-5": "claude-opus-5-6",
+        "claude-opus-5-5": "claude-opus-5-6",
+        "claude-fable-5-1": "claude-fable-5-2",
+        "claude-sonnet-5": "claude-sonnet-5-6",
+        "claude-sonnet-5-5": "claude-sonnet-5-6",
+        "claude-haiku-4-5-20251001": "claude-haiku-5-5",
+    ]
+
+    /// Launch sweep, run from `init` — before Settings can render and before `live()` resolves
+    /// the real LLM. Anything not in the table (a hand-typed CLI alias, say) is left alone.
+    nonisolated static func upgradeStoredModels(in defaults: UserDefaults = .standard) {
+        for key in ["coachingModel", "claudeCLIModel"] {
+            if let successor = defaults.string(forKey: key).flatMap({ supersededModels[$0] }) {
+                defaults.set(successor, forKey: key)
+            }
+        }
+    }
+
     nonisolated static func resolveModel() -> String {
         UserDefaults.standard.string(forKey: "coachingModel") ?? AnthropicClient.defaultModel
+    }
+
+    /// Settings → Transcription. An unrecognized stored value falls back to the default.
+    nonisolated static func resolveTranscriptionModel(in defaults: UserDefaults = .standard) -> WhisperModel {
+        defaults.string(forKey: "transcriptionModel").flatMap(WhisperModel.init) ?? .accurate
     }
 
     nonisolated static func resolveLLM() -> CoachingLLM {
@@ -469,7 +606,7 @@ final class AppEnvironment: ObservableObject {
             return ClaudeCodeCLIClient(executable: cli,
                                        model: d.string(forKey: "claudeCLIModel").flatMap {
                                            $0.isEmpty ? nil : $0
-                                       } ?? "claude-opus-5-5")
+                                       } ?? AnthropicClient.defaultModel)
         }
         if d.string(forKey: "coachingProvider") == "gemini" {
             return OpenAICompatibleClient(
@@ -484,6 +621,13 @@ final class AppEnvironment: ObservableObject {
         return OpenAICompatibleClient(baseURL: url,
                                       model: d.string(forKey: "openAICompatModel") ?? "",
                                       apiKey: SecretStore.read(key: "openai-compat-api-key") ?? "")
+    }
+
+    /// True when `baseURL` would carry the transcript and API key unencrypted over a network.
+    nonisolated static func sendsUnencrypted(baseURL: String) -> Bool {
+        guard let url = URL(string: baseURL), url.scheme?.lowercased() == "http",
+              let host = url.host?.lowercased() else { return false }
+        return !["localhost", "127.0.0.1", "::1"].contains(host)
     }
 
     /// Resolve off the main thread. Retained defensively — the key is now a cheap SecretStore
@@ -502,22 +646,43 @@ final class AppEnvironment: ObservableObject {
         coordinator.coaching = coaching
     }
 
+    /// Opens the database and prompts and makes Debrief's folders private. Split from `live()`,
+    /// which tests can't run, so they can check that a launch does all of it.
+    nonisolated static func openStores(at loc: DataLocations.Resolved,
+                                       supportRoot: URL) throws -> (db: AppDatabase, prompts: PromptStore) {
+        let db = try AppDatabase.onDisk(at: loc.db.appendingPathComponent("debrief.sqlite"))
+        let prompts = PromptStore(directory: loc.prompts)
+        try prompts.ensureDefaults()
+        // Every one of these is Debrief's own folder (a relocated one is a subfolder it
+        // names inside the chosen parent). The export folder is the user's: never listed.
+        DataLocations.restrictPermissions([supportRoot, loc.audio, loc.db, loc.prompts])
+        return (db, prompts)
+    }
+
     static func live() -> AppEnvironment {
         do {
             // MUST run before any store opens — it may move the DB directory.
             let loc = DataLocations.resolveAndReconcile()
-            let db = try AppDatabase.onDisk(at: loc.db.appendingPathComponent("debrief.sqlite"))
-            let prompts = PromptStore(directory: loc.prompts)
-            try prompts.ensureDefaults()
+            let (db, prompts) = try openStores(at: loc, supportRoot: RecordingStore.appSupportRoot())
             // Start with an empty-key client; the real LLM is resolved off-main below.
             // Coaching only runs long after launch (post-finalize), by which point the
             // real client has been swapped in.
             let coaching = CoachingService(db: db, prompts: prompts,
                                            llm: AnthropicClient(apiKey: "", model: resolveModel()))
             let keepAudio = UserDefaults.standard.bool(forKey: "keepAudioAfterTranscription")
+            // Read once per launch, never swapped live: one interview's chunks must all go
+            // through one model. Switching mid-call to a model that then can't be downloaded
+            // would leave half a transcript that still finalizes as a success.
+            let model = resolveTranscriptionModel()
+            let transcriber = WhisperTranscriber(model: model)
+            // A model the user just opted into isn't on disk yet: fetch and compile it now
+            // (minutes) rather than in the middle of their next call. Failure is logged by the
+            // transcriber and retried on first use. The default model only ever downloads on
+            // first use, as the README's privacy section says.
+            if model != .accurate { Task.detached { try? await transcriber.prepare() } }
             let coordinator = RecordingCoordinator(
                 db: db, coaching: coaching,
-                transcriber: WhisperTranscriber(model: .accurate),
+                transcriber: transcriber,
                 makeMicRecorder: { MicRecorder(writer: $0) },
                 makeSystemRecorder: { SystemAudioRecorder(writer: $0) },
                 recordingsRoot: loc.audio,
@@ -562,11 +727,13 @@ final class AppEnvironment: ObservableObject {
             // Only pollDetection (which touches the coordinator) needs the main actor.
             Task { let snapshot = DetectionProbes.snapshot(); await self?.pollDetection(snapshot, at: Date()) }
         }
+        detect.tolerance = 0.3   // on all three: lets macOS batch the wakeup with others
         RunLoop.main.add(detect, forMode: .common)
         detectTimer = detect
         let health = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.coordinator.checkStreamHealth(now: Date()) }
         }
+        health.tolerance = 1
         RunLoop.main.add(health, forMode: .common)
         healthTimer = health
         // A process tap delivers nothing while the output device is idle, so a level meter
@@ -586,6 +753,7 @@ final class AppEnvironment: ObservableObject {
         let meter = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.coordinator.expireStaleLevels() }
         }
+        meter.tolerance = 0.1
         RunLoop.main.add(meter, forMode: .common)
         meterTimer = meter
     }

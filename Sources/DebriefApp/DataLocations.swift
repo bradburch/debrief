@@ -71,6 +71,19 @@ enum DataLocations {
         }
     }
 
+    /// Makes Debrief's own directories readable only by this user. New ones are created that
+    /// way; this fixes those an earlier version made 0755. Best effort: a volume that can't
+    /// hold the mode must not stop the app launching.
+    static func restrictPermissions(_ dirs: [URL], fm: FileManager = .default) {
+        for dir in dirs where fm.fileExists(atPath: dir.path) {
+            do {
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            } catch {
+                logger.error("could not restrict \(dir.path, privacy: .public): \(error, privacy: .public)")
+            }
+        }
+    }
+
     /// Moves directory `from` to `to`. No-op if equal or if the source doesn't exist (no data
     /// yet). Moves into an empty pre-existing target; refuses a non-empty one rather than
     /// overwrite. This is the only place that can lose data, so it is deliberately conservative.

@@ -52,8 +52,9 @@ extension Color {
 
 // MARK: - Status capsule
 
-/// A small tinted pill for a status or verdict. Tint at low opacity behind text in the full
-/// colour keeps it legible in both appearances without shouting.
+/// A small tinted pill for a status or verdict. The colour lives in the mark — the icon, or a
+/// dot when there is none — and the words stay in the label colour: coloured text on its own
+/// tint measured about 2:1 in light mode.
 struct StatusCapsule: View {
     let text: String
     var color: Color = .secondary
@@ -61,13 +62,17 @@ struct StatusCapsule: View {
 
     var body: some View {
         HStack(spacing: Spacing.xs) {
-            if let systemImage { Image(systemName: systemImage).imageScale(.small) }
+            if let systemImage {
+                Image(systemName: systemImage).imageScale(.small).foregroundStyle(color)
+            } else if color != .secondary {
+                Circle().fill(color).frame(width: 6, height: 6)
+            }
             Text(text).lineLimit(1)
+                .foregroundStyle(color == .secondary ? Color.secondary : Color.primary)
         }
         .font(.caption.weight(.medium))
-        .foregroundStyle(color)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2)
+        .padding(.horizontal, Spacing.s)
+        .padding(.vertical, Spacing.xxs)
         .background(color.opacity(0.14), in: Capsule())
         .fixedSize()
     }
@@ -133,16 +138,11 @@ extension View {
 /// A section title with an optional trailing accessory (a count, a button).
 struct SectionHeader<Accessory: View>: View {
     let title: String
-    var systemImage: String? = nil
     @ViewBuilder var accessory: () -> Accessory
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-            if let systemImage {
-                Label(title, systemImage: systemImage)
-            } else {
-                Text(title)
-            }
+            Text(title)
             Spacer(minLength: Spacing.s)
             accessory()
                 .font(.callout)
@@ -153,15 +153,34 @@ struct SectionHeader<Accessory: View>: View {
 }
 
 extension SectionHeader where Accessory == EmptyView {
-    init(_ title: String, systemImage: String? = nil) {
-        self.init(title: title, systemImage: systemImage) { EmptyView() }
+    init(_ title: String) {
+        self.init(title: title) { EmptyView() }
+    }
+}
+
+/// One line of a plain bulleted list. A small solid dot, not an outlined circle: that reads as
+/// a checkbox you could tick.
+struct BulletRow: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+            Circle().fill(.secondary).frame(width: 4, height: 4)
+                // Sits at mid-x-height instead of on the baseline.
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                .accessibilityHidden(true)
+            Text(text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
     }
 }
 
 // MARK: - Inline messages
 
 /// A one-line (or few-line) status message: a warning, an error, or a neutral note. One
-/// shape for every "something to know" line so they don't each pick their own colour.
+/// shape for every "something to know" line so they don't each pick their own colour. Only the
+/// icon is coloured; the words stay readable on any background.
 struct InlineMessage: View {
     enum Kind { case info, warning, error }
     let text: String
@@ -175,13 +194,12 @@ struct InlineMessage: View {
             Image(systemName: symbol).foregroundStyle(color)
         }
         .font(.caption)
-        .foregroundStyle(kind == .info ? AnyShapeStyle(.secondary) : AnyShapeStyle(color))
+        .foregroundStyle(kind == .info ? Color.secondary : Color.primary)
     }
 
     private var symbol: String {
         switch kind {
         case .info: return "info.circle"
-        // Orange, not yellow: yellow text is unreadable on a light background.
         case .warning: return "exclamationmark.triangle.fill"
         case .error: return "xmark.octagon.fill"
         }
@@ -216,11 +234,44 @@ struct LevelMeter: View {
             }
         }
         .frame(width: width, height: 5)
-        .animation(.easeOut(duration: 0.15), value: fraction)
+        // Not animated. Levels arrive every 0.1s, so an easing curve is always mid-flight and
+        // redraws at the display's full refresh rate for the whole recording.
         .accessibilityElement()
         .accessibilityValue("\(Int(fraction * 100)) percent")
     }
 }
+
+// MARK: - Links in model-written text
+
+extension View {
+    /// For markdown an LLM wrote. Its link text says nothing reliable about where the link
+    /// goes, and the transcript it was written from is partly someone else's words, so a click
+    /// shows the real URL and asks first. Anything but http(s) is ignored.
+    func confirmsLinks() -> some View { modifier(ConfirmsLinks()) }
+}
+
+private struct ConfirmsLinks: ViewModifier {
+    @State private var pending: URL?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in
+                guard isWebLink(url) else { return .discarded }
+                pending = url
+                return .handled
+            })
+            .alert("Open this link?", isPresented: Binding(get: { pending != nil },
+                                                           set: { if !$0 { pending = nil } }),
+                   presenting: pending) { url in
+                Button("Open") { NSWorkspace.shared.open(url) }
+                Button("Cancel", role: .cancel) {}
+            } message: { url in
+                Text(verbatim: url.absoluteString)
+            }
+    }
+}
+
+func isWebLink(_ url: URL) -> Bool { ["http", "https"].contains(url.scheme?.lowercased()) }
 
 // MARK: - Flow layout
 

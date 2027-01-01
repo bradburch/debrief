@@ -38,12 +38,13 @@ final class ClaudeCodeCLIIntegrationTests: XCTestCase {
                 - Round type: Behavioral
                 - Duration: 5 minutes
 
-                Transcript:
+                <transcript>
                 THEM: Tell me about a time you disagreed with a teammate.
                 YOU: Um, so, there was this one time, we disagreed about the database. I \
                 thought Postgres, he thought Mongo. We talked about it. It worked out fine.
                 THEM: What was the outcome for the project?
                 YOU: Yeah it was fine, we shipped it.
+                </transcript>
                 """,
             dimensions: dimensions)
 

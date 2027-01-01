@@ -13,6 +13,19 @@ struct NeverCalledLLM: CoachingLLM {
     }
 }
 
+/// Records the system prompt a chat would have sent.
+private final class CapturingChatLLM: CoachingLLM, @unchecked Sendable {
+    var system: String?
+    func generateCoaching(systemPrompt: String, userMessage: String,
+                          dimensions: [String]) async throws -> CoachingResult {
+        throw ClaudeError.emptyResponse
+    }
+    func chat(system: String, messages: [ChatMessage]) async throws -> String {
+        self.system = system
+        return "reply"
+    }
+}
+
 final class TranscriptOnlyRoundTests: XCTestCase {
     var db: AppDatabase!
     var prompts: PromptStore!
@@ -168,6 +181,50 @@ final class TranscriptOnlyRoundTests: XCTestCase {
         // Coaching it directly is what marks it skipped, and that path is covered above.
         let status = try XCTUnwrap(db.sessionDetail(id: id)).session.coachingStatus
         XCTAssertNotEqual(status, .failed, "a transcript-only round was recorded as failed")
+    }
+
+    // MARK: - Company chat
+
+    func testCompanyChatOmitsTranscriptOnlyRounds() async throws {
+        let mock = try seedSession(roundType: .mockInterview)
+        let real = try seedSession(roundType: .behavioral)
+        let llm = CapturingChatLLM()
+        _ = try await CoachingService(db: db, prompts: prompts, llm: llm)
+            .askAboutCompany(sessionIds: [mock, real], messages: [.init(role: .user, content: "?")])
+
+        let system = try XCTUnwrap(llm.system)
+        XCTAssertTrue(system.contains(RoundType.behavioral.displayName))
+        XCTAssertFalse(system.contains(RoundType.mockInterview.displayName), "a transcript-only round was sent")
+        XCTAssertEqual(system.components(separatedBy: "## Transcript").count - 1, 1)
+    }
+
+    func testCompanyChatWithOnlyTranscriptOnlyRoundsMakesNoCall() async throws {
+        let mock = try seedSession(roundType: .mockInterview)
+        let llm = CapturingChatLLM()
+        do {
+            _ = try await CoachingService(db: db, prompts: prompts, llm: llm)
+                .askAboutCompany(sessionIds: [mock], messages: [.init(role: .user, content: "?")])
+            XCTFail("expected a refusal")
+        } catch { XCTAssertEqual(error as? ClaudeError, .onlyTranscriptOnlyRounds) }
+        XCTAssertNil(llm.system)
+    }
+
+    /// With its prompt file deleted the round type reads as scored; the status still knows.
+    func testCompanyChatOmitsSkippedRoundsWhosePromptIsGone() async throws {
+        let custom = RoundType(rawValue: "practice")
+        try prompts.write("transcript-only: true\n\n# Overlay: practice", for: custom)
+        let id = try seedSession(roundType: custom)
+        let llm = CapturingChatLLM()
+        let service = CoachingService(db: db, prompts: prompts, llm: llm)
+        try await service.coach(sessionId: id)
+        try prompts.delete(custom)
+        XCTAssertFalse(prompts.isTranscriptOnly(custom))
+
+        do {
+            _ = try await service.askAboutCompany(sessionIds: [id], messages: [.init(role: .user, content: "?")])
+            XCTFail("expected a refusal")
+        } catch { XCTAssertEqual(error as? ClaudeError, .onlyTranscriptOnlyRounds) }
+        XCTAssertNil(llm.system)
     }
 
     // MARK: - Editing round types

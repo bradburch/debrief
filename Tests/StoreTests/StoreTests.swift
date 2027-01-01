@@ -200,6 +200,48 @@ final class StoreTests: XCTestCase {
         XCTAssertFalse(recent.contains { $0.tag == "old_only_tag" })
     }
 
+    /// A round switched to transcript-only after it was coached keeps its tags, and must
+    /// neither feed the next prompt nor use up a slot in the window.
+    func testRecentWeaknessTagsLeavesOutSkippedSessions() throws {
+        let co = try db.fetchOrCreateCompany(named: "Acme")
+        var ids: [Int64] = []
+        for (i, tag) in ["scored_tag", "practice_tag"].enumerated() {
+            let s = try db.insertSession(.init(id: nil, companyId: co.id!, roundType: .behavioral,
+                                               date: Date(timeIntervalSince1970: Double(i) * 86_400),
+                                               durationSeconds: 60, contextNotes: "", coachingStatus: .pending))
+            try db.saveFeedback(.init(id: nil, sessionId: s.id!, proseDebrief: "", scoresJSON: "{}",
+                                      highlightsJSON: "[]", actionItemsJSON: "[]", overallScore: 3), tags: [tag])
+            ids.append(s.id!)
+        }
+        XCTAssertEqual(try db.recentWeaknessTags(limitSessions: 1).map(\.tag), ["practice_tag"])
+        try db.markCoachingSkipped(sessionId: ids[1])
+        XCTAssertEqual(try db.recentWeaknessTags(limitSessions: 1).map(\.tag), ["scored_tag"])
+    }
+
+    /// `before` is strict on (date, id): not the session itself, not a later one, and a tie on
+    /// date goes by id. The window and the skipped rule still apply.
+    func testRecentWeaknessTagsBeforeASessionSeesOnlyEarlierOnes() throws {
+        let co = try db.fetchOrCreateCompany(named: "Acme")
+        var ids: [Int64] = []
+        for (day, tag) in [(0, "a"), (1, "b"), (1, "c"), (2, "d")] {
+            let s = try db.insertSession(.init(id: nil, companyId: co.id!, roundType: .behavioral,
+                                               date: Date(timeIntervalSince1970: Double(day) * 86_400),
+                                               durationSeconds: 60, contextNotes: "", coachingStatus: .pending))
+            try db.saveFeedback(.init(id: nil, sessionId: s.id!, proseDebrief: "", scoresJSON: "{}",
+                                      highlightsJSON: "[]", actionItemsJSON: "[]", overallScore: 3), tags: [tag])
+            ids.append(s.id!)
+        }
+        func tags(before i: Int, limit: Int = 10) throws -> [String] {
+            try db.recentWeaknessTags(limitSessions: limit, before: ids[i]).map(\.tag)
+        }
+        XCTAssertEqual(try tags(before: 0), [])
+        XCTAssertEqual(try tags(before: 1), ["a"])
+        XCTAssertEqual(try tags(before: 2), ["a", "b"])
+        XCTAssertEqual(try tags(before: 3, limit: 1), ["c"])
+        try db.markCoachingSkipped(sessionId: ids[2])
+        XCTAssertEqual(try tags(before: 3, limit: 1), ["b"])
+    }
+
     func testPipelineGroupsByCompany() throws {
         let a = try db.fetchOrCreateCompany(named: "Acme")
         let b = try db.fetchOrCreateCompany(named: "Beta")

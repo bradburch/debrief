@@ -2,7 +2,7 @@ import SwiftUI
 import Store
 import CaptureKit
 
-/// Shown in the menu-bar popover when a previous launch left orphaned recording
+/// Shown in the menu-bar popover and the main window's bar when a previous launch left orphaned recording
 /// directories on disk (e.g. the app was `kill -9`'d mid-call). Offers to
 /// re-transcribe the salvaged chunks into a session, or discard them.
 struct RecoveryPrompt: View {
@@ -42,7 +42,7 @@ struct RecoveryPrompt: View {
             CompanyField(text: $company)
                 .textFieldStyle(.roundedBorder)
             Picker("Round", selection: $roundType) {
-                ForEach(env.prompts.availableRoundTypes(), id: \.self) { Text($0.displayName).tag($0) }
+                ForEach(env.roundTypes, id: \.self) { Text($0.displayName).tag($0) }
             }
             // The same latch as the stop-form, and the same undo: here criteria and the plan
             // claim are set at apply and otherwise released only by recovering or discarding.
@@ -59,7 +59,7 @@ struct RecoveryPrompt: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Remove grading criteria")
-                    .help("Don't apply these criteria, and keep the planned call")
+                    .help("Don’t apply these criteria, and keep the planned call")
                 }
                 .help(criteria)
             }
@@ -68,7 +68,8 @@ struct RecoveryPrompt: View {
                 // role. Recover stays an ordinary button: the popover may stack several of
                 // these above a prominent "Start recording", and a column of blue buttons
                 // makes none of them read as the primary action.
-                Button("Discard", role: .destructive) { env.discard(dir) }
+                Button("Discard", role: .destructive, action: confirmDiscard)
+                    .disabled(isRecovering)
                 Spacer()
                 Button("Recover") {
                     isRecovering = true
@@ -86,17 +87,29 @@ struct RecoveryPrompt: View {
             }
             .padding(.top, Spacing.xxs)
         }
-        .padding(Spacing.m)
-        .background(Color.orange.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-            .strokeBorder(Color.orange.opacity(0.3), lineWidth: 0.5))
+        .card(padding: Spacing.m)
         // This surface never runs startRecording's refresh, and it is the one that shows up
         // after a crash — when the plan for the crashed call is exactly what's needed.
-        .onAppear { env.refreshPlannedCalls() }
+        .onAppear {
+            env.refreshPlannedCalls()
+            env.refreshRoundTypes()
+        }
+    }
+
+    /// An NSAlert, not a SwiftUI dialog: a `MenuBarExtra` window can't reliably present one.
+    private func confirmDiscard() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Discard this recording?"
+        alert.informativeText = "The audio is deleted and can’t be transcribed or recovered."
+        alert.addButton(withTitle: "Keep")
+        alert.addButton(withTitle: "Discard").hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn { env.discard(dir) }
     }
 
     private func applyPlan(_ plan: PlannedCall) {
+        env.refreshRoundTypes()
         company = plan.companyName
         roundType = plan.roundType
         notes = AppEnvironment.contextNotes(role: plan.role, notes: plan.notes)
@@ -112,7 +125,8 @@ struct RecoveryPrompt: View {
         if let raw = item.roundType {
             let candidate = RoundType(rawValue: raw)
             // Gated for the same reason as AppEnvironment.apply: the Picker binds by tag.
-            if env.prompts.availableRoundTypes().contains(candidate) { roundType = candidate }
+            env.refreshRoundTypes()
+            if env.roundTypes.contains(candidate) { roundType = candidate }
         }
     }
 }

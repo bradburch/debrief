@@ -47,7 +47,7 @@ final class ClaudeClientTests: XCTestCase {
             XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-version"), "2023-06-01")
             // Verify the request body carries model + structured output config.
             let body = try! JSONSerialization.jsonObject(with: request.bodyData()) as! [String: Any]
-            XCTAssertEqual(body["model"] as? String, "claude-opus-5-5")
+            XCTAssertEqual(body["model"] as? String, "claude-opus-5-6")
             XCTAssertNotNil((body["output_config"] as? [String: Any])?["format"])
             return (200, self.envelope(text: Self.goodPayload))
         }
@@ -102,6 +102,46 @@ final class ClaudeClientTests: XCTestCase {
         } catch let e as ClaudeError { XCTAssertEqual(e, .truncated) } catch { XCTFail("\(error)") }
     }
 
+    /// On Claude 5.6 an earlier text block can hold unfinished JSON; the answer is the last one.
+    func testCoachingReadsLastTextBlock() async throws {
+        MockURLProtocol.handler = { _ in
+            (200, try! JSONSerialization.data(withJSONObject: [
+                "content": [["type": "text", "text": #"{"prose_debrief":"Goo"#], ["type": "text", "text": Self.goodPayload]],
+                "stop_reason": "end_turn",
+            ] as [String: Any]))
+        }
+        let result = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+        XCTAssertEqual(result.proseDebrief, "Good interview.")
+    }
+
+    /// The mismatched response is discarded even though its text would decode.
+    func testSchemaEnforcementFailureIsDiscardedAndResentOnce() async throws {
+        nonisolated(unsafe) var calls = 0
+        MockURLProtocol.handler = { _ in
+            calls += 1
+            return calls == 1
+                ? (200, self.envelope(text: Self.goodPayload.replacingOccurrences(of: "Good", with: "Discarded"),
+                                      stopReason: "schema_enforcement_failed"))
+                : (200, self.envelope(text: Self.goodPayload))
+        }
+        let result = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+        XCTAssertEqual(result.proseDebrief, "Good interview.")
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testSchemaEnforcementFailureGivesUpAfterOneResend() async {
+        nonisolated(unsafe) var calls = 0
+        MockURLProtocol.handler = { _ in
+            calls += 1
+            return (200, self.envelope(text: Self.goodPayload, stopReason: "schema_enforcement_failed"))
+        }
+        do {
+            _ = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+            XCTFail("expected throw")
+        } catch let e as ClaudeError { XCTAssertEqual(e, .schemaEnforcementFailed) } catch { XCTFail("\(error)") }
+        XCTAssertEqual(calls, 2, "each attempt bills, so the resend is bounded")
+    }
+
     func testRequestBodyUsesConfiguredModel() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockURLProtocol.self]
@@ -113,6 +153,68 @@ final class ClaudeClientTests: XCTestCase {
             return (200, self.envelope(text: Self.goodPayload))
         }
         _ = try await client.generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+    }
+
+    /// The model writes fields in the order the request lists them, so evidence must come before
+    /// scores and scores before the verdict — in the raw bytes, which parsing would hide. Apart
+    /// from order, the request must be what the plain dictionary would have sent.
+    func testSchemaIsSentEvidenceFirstAndOtherwiseUnchanged() async throws {
+        for (model, effort) in [("claude-opus-5-6", "high"), ("claude-haiku-4-5-20251001", nil)] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [MockURLProtocol.self]
+            let client = AnthropicClient(apiKey: "k", model: model, session: URLSession(configuration: config))
+            nonisolated(unsafe) var sent = Data()
+            MockURLProtocol.handler = { sent = $0.bodyData(); return (200, self.envelope(text: Self.goodPayload)) }
+            _ = try await client.generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+
+            var outputConfig: [String: Any] = ["format": ["type": "json_schema",
+                                                          "schema": AnthropicClient.outputSchema(dimensions: Self.dims)]]
+            outputConfig["effort"] = effort
+            let unordered: [String: Any] = [
+                "model": model, "max_tokens": 16000, "thinking": client.thinkingParam, "system": "s",
+                "messages": [["role": "user", "content": "u"]], "output_config": outputConfig,
+            ]
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: sent) as? NSDictionary, unordered as NSDictionary, model)
+
+            let raw = String(decoding: sent, as: UTF8.self)
+            func positions(_ keys: [String]) throws -> [String.Index] {
+                try keys.map { try XCTUnwrap(raw.range(of: "\"\($0)\":{\"")?.lowerBound, $0) }
+            }
+            for keys in [["highlights", "process_notes", "scores", "advancement_rationale", "advancement",
+                          "weakness_tags", "action_items", "prose_debrief"], Self.dims] {
+                let found = try positions(keys)
+                XCTAssertEqual(found, found.sorted(), "\(keys) sent out of order: \(raw)")
+            }
+            XCTAssertEqual(raw.components(separatedBy: #"{"t":{"type":"string"},"note":{"type":"string"}}"#).count - 1, 2)
+        }
+    }
+
+    /// Dimension keys come from user-editable markdown, and the schema text is built by hand.
+    func testSchemaJSONStaysValidForAwkwardKeys() throws {
+        let dims = ["quo\"te", "back\\slash}", "new\nline", "properties", "items", "required", "étape"]
+        let schema = AnthropicClient.outputSchema(dimensions: dims)
+        for order in [AnthropicClient.fieldOrder, ["scores"]] {  // a field left out of the order is still sent
+            let text = try AnthropicClient.schemaJSON(schema, order: order)
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary, schema as NSDictionary)
+        }
+        XCTAssertEqual(Set(AnthropicClient.fieldOrder), Set((schema["properties"] as! [String: Any]).keys))
+    }
+
+    func testEmptyOrPlaceholderProseIsRejected() async throws {
+        for field in ["Good interview.", "Recovered well after the hint."] {
+            for filler in ["", " \\n ", "placeholder", " Placeholder "] {
+                let payload = Self.goodPayload.replacingOccurrences(of: field, with: filler)
+                MockURLProtocol.handler = { _ in (200, self.envelope(text: payload)) }
+                do {
+                    _ = try await makeClient().generateCoaching(systemPrompt: "s", userMessage: "u", dimensions: Self.dims)
+                    XCTFail("accepted \(payload)")
+                } catch is DecodingError {} catch { XCTFail("\(error)") }
+                // The local-model and CLI clients share this decoder.
+                XCTAssertThrowsError(try OpenAICompatibleClient.decodeCoaching(from: payload, dimensions: Self.dims)) {
+                    XCTAssertEqual($0 as? ClaudeError, .emptyResponse)
+                }
+            }
+        }
     }
 
     func testThinkingConfigMatchesModelCapability() async throws {
@@ -138,6 +240,10 @@ final class ClaudeClientTests: XCTestCase {
         // Sonnet 5.5 400s on "disabled" and on budget_tokens; adaptive is its only on-mode.
         let sonnet55 = try await thinking(forModel: "claude-sonnet-5-5")
         XCTAssertEqual(sonnet55["type"] as? String, "adaptive")
+        for current in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+            let config = try await thinking(forModel: current)
+            XCTAssertEqual(config["type"] as? String, "adaptive", current)
+        }
         // Haiku 4.5 rejects adaptive (400); it must get enabled + a budget under max_tokens.
         let haiku = try await thinking(forModel: "claude-haiku-4-5-20251001")
         XCTAssertEqual(haiku["type"] as? String, "enabled")
@@ -197,6 +303,22 @@ final class ClaudeClientResponseMetaTests: XCTestCase {
         XCTAssertEqual(meta.stopReason, "max_tokens")
         XCTAssertEqual(meta.thinking, "hmm")
         XCTAssertEqual(meta.text, "{")
+    }
+
+    /// These reach the screen. Without a description the user sees "ClaudeError error 0", and a
+    /// quoted body could echo the request back at them.
+    func testEveryErrorIsASentenceAndNeverQuotesTheResponseBody() {
+        let codes = [0, 400, 401, 403, 404, 413, 429, 500, 529]
+        let errors = codes.map { ClaudeError.httpStatus($0, body: "BODY_MARKER") }
+            + [.refusal, .truncated, .schemaEnforcementFailed, .emptyResponse, .chatUnsupported,
+               .onlyTranscriptOnlyRounds]
+        for error in errors {
+            XCTAssertNotNil(error.errorDescription, "\(error)")
+            XCTAssertFalse(error.localizedDescription.contains("BODY_MARKER"), "\(error)")
+            XCTAssertTrue(error.localizedDescription.hasSuffix("."), "\(error)")
+        }
+        XCTAssertEqual(ClaudeError.httpStatus(401, body: "").localizedDescription,
+                       "The API key was rejected. Check it in Settings.")
     }
 }
 

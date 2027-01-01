@@ -52,7 +52,8 @@ public struct PromptStore: Sendable {
     /// Any user edits are preserved next to the file as `<name>.md.pre-dimensions.bak` rather
     /// than silently discarded — we can't merge them, but we must not lose them.
     public func ensureDefaults() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         for (file, content) in Self.defaults {
             let url = directory.appendingPathComponent(file)
             guard FileManager.default.fileExists(atPath: url.path) else {
@@ -142,7 +143,8 @@ public struct PromptStore: Sendable {
     }
 
     public func write(_ markdown: String, for type: RoundType) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         try markdown.write(to: directory.appendingPathComponent("\(type.rawValue).md"),
                            atomically: true, encoding: .utf8)
     }
@@ -225,12 +227,21 @@ public struct PromptStore: Sendable {
         // debrief — coach from the base rubric alone.
         let overlay = (try? String(contentsOf: directory.appendingPathComponent("\(roundType.rawValue).md"),
                                    encoding: .utf8)) ?? ""
+        // Filtered here as well as on save: rows stored before that filter existed are still in
+        // the table, and a debrief's system prompt is where they would do harm. Spellings that
+        // normalise to the same tag are counted together.
+        var counts: [String: Int] = [:]
+        for h in historyTags {
+            if let tag = CoachingService.normalizedTag(h.tag) { counts[tag, default: 0] += h.count }
+        }
         let history: String
-        if historyTags.isEmpty {
+        if counts.isEmpty {
             history = "## Prior session history\n\nNo prior session history."
         } else {
-            let lines = historyTags.map { "- \($0.tag) (x\($0.count))" }.joined(separator: "\n")
-            history = "## Prior session history\n\nRecurring weakness tags from this candidate's recent interviews:\n\(lines)"
+            let lines = counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }
+                .map { "- \($0.key) (x\($0.value))" }.joined(separator: "\n")
+            history = "## Prior session history\n\nWeakness tags from this candidate's recent earlier interviews. "
+                + "(xN) is how many of those interviews carried the tag; it is not a streak.\n\(lines)"
         }
         var sections = overlay.isEmpty ? [base, history] : [base, overlay, history]
         let trimmed = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)

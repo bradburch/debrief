@@ -94,6 +94,16 @@ func sha256(_ s: String) -> String {
     SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
+extension ResponseMeta.Usage {
+    static func += (a: inout Self, b: Self) {
+        func sum(_ x: Int?, _ y: Int?) -> Int? { x == nil && y == nil ? nil : (x ?? 0) + (y ?? 0) }
+        a.inputTokens += b.inputTokens
+        a.outputTokens += b.outputTokens
+        a.cacheReadInputTokens = sum(a.cacheReadInputTokens, b.cacheReadInputTokens)
+        a.cacheCreationInputTokens = sum(a.cacheCreationInputTokens, b.cacheCreationInputTokens)
+    }
+}
+
 /// What the real CoachingService handed the model, plus what came back.
 final class Capture: @unchecked Sendable {
     private let lock = NSLock()
@@ -101,7 +111,16 @@ final class Capture: @unchecked Sendable {
     private var _request: (system: String, user: String, dims: [String])?
     var meta: ResponseMeta? { lock.withLock { _meta } }
     var request: (system: String, user: String, dims: [String])? { lock.withLock { _request } }
-    func set(_ m: ResponseMeta) { lock.withLock { _meta = m } }
+    /// A second response means the client resent after `schema_enforcement_failed`. The
+    /// discarded one billed too, so its tokens carry over. Returns whether this was a resend.
+    func set(_ m: ResponseMeta) -> Bool {
+        lock.withLock {
+            let previous = _meta
+            _meta = m
+            if let u = previous?.usage { _meta?.usage += u }
+            return previous != nil
+        }
+    }
     func set(system: String, user: String, dims: [String]) { lock.withLock { _request = (system, user, dims) } }
 }
 
@@ -161,7 +180,8 @@ enum Runner {
         case is CeilingExceeded, is CancellationError: return "timeout"
         case ClaudeError.httpStatus(let code, _): return code >= 500 ? "http_5xx" : "http_4xx"
         case let u as URLError: return u.code == .timedOut || u.code == .cancelled ? "timeout" : "transport"
-        case ClaudeError.refusal, ClaudeError.truncated, ClaudeError.emptyResponse, is DecodingError:
+        case ClaudeError.refusal, ClaudeError.truncated, ClaudeError.schemaEnforcementFailed,
+             ClaudeError.emptyResponse, is DecodingError:
             // A 200 whose content broke the contract is the model's failure; an envelope we
             // couldn't even decode (no meta) is the harness's.
             return meta != nil ? nil : "decode"
@@ -225,7 +245,7 @@ enum Runner {
         } catch { return failed("harness", "setup", error) }
 
         let client = AnthropicClient(apiKey: cfg.apiKey, model: model, session: cfg.session,
-                                     onResponse: { capture.set($0) })
+                                     onResponse: { if capture.set($0) { retries.bump() } })
         let service = CoachingService(db: db, prompts: prompts,
                                       llm: CapturingLLM(client: client, capture: capture, retries: retries))
         var thrown: Error?
@@ -455,10 +475,11 @@ enum EvalFiles {
 
     /// First-party $/MTok (input, output).
     static let prices: [String: (in: Double, out: Double)] = [
-        "claude-fable-5-1": (10, 50), "claude-fable-5": (10, 50),
-        "claude-opus-5-5": (4, 20), "claude-opus-5": (5, 25),
+        "claude-fable-5-2": (8, 40), "claude-fable-5-1": (10, 50), "claude-fable-5": (10, 50),
+        "claude-opus-5-6": (4, 20), "claude-opus-5-5": (4, 20), "claude-opus-5": (5, 25),
         "claude-opus-4-8": (5, 25), "claude-opus-4-7": (5, 25), "claude-opus-4-6": (5, 25),
-        "claude-sonnet-5-5": (2, 10), "claude-sonnet-5": (2, 10), "claude-sonnet-4-6": (3, 15),
+        "claude-sonnet-5-6": (2, 10), "claude-sonnet-5-5": (2, 10), "claude-sonnet-5": (2, 10),
+        "claude-sonnet-4-6": (3, 15),
         "claude-haiku-5-5": (0.10, 0.50), "claude-haiku-4-5": (1, 5),
     ]
 

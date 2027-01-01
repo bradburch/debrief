@@ -11,7 +11,7 @@ struct DebriefApp: App {
         MenuBarExtra {
             MenuBarView().environmentObject(env)
         } label: {
-            MenuBarLabel(symbol: menuBarSymbol, caption: menuBarCaption)
+            MenuBarLabel(symbol: menuBarSymbol, caption: menuBarCaption, accessibilityText: menuBarAccessibilityText)
         }
         .menuBarExtraStyle(.window)
 
@@ -23,7 +23,26 @@ struct DebriefApp: App {
         // the size a fresh install opens at and nothing more — the user's own size wins
         // from then on. An AppKit frame-autosave shim here is not just redundant, it
         // writes a second, competing record.
-        .defaultSize(width: 1100, height: 700)
+        .defaultSize(width: 1280, height: 800)
+        .commands {
+            // Settings is a tab, not a `Settings` scene, so the standard item has to be made.
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    env.selectedTab = .settings
+                    AppDelegate.focusMainWindow()
+                }
+                .keyboardShortcut(",")
+            }
+        }
+    }
+
+    private var menuBarSymbol: String {
+        Self.menuBarSymbol(
+            phase: env.coordinator.recordingPhase,
+            hasActiveJobs: env.coordinator.hasActiveJobs,
+            needsAttention: !env.recoverableSessions.isEmpty
+                || env.coordinator.finalizeJobs.contains { $0.failure != nil },
+            callDetected: env.callDetected)
     }
 
     /// Recording and finalizing are concurrent states now, so one symbol has to stand for
@@ -32,13 +51,20 @@ struct DebriefApp: App {
     /// lists the jobs themselves either way.
     /// Order is deliberate: a failed *start* outranks a running job, because it means nothing
     /// is being captured right now and the user has to act. Hiding it behind an hourglass
-    /// reads as "busy, all fine".
-    private var menuBarSymbol: String {
-        if case .recording = env.coordinator.recordingPhase { return "record.circle.fill" }
-        if case .failed = env.coordinator.recordingPhase { return "exclamationmark.circle" }
-        if env.coordinator.hasActiveJobs { return "hourglass.circle" }
-        if env.coordinator.finalizeJobs.contains(where: { $0.failure != nil }) { return "exclamationmark.circle" }
-        return env.callDetected ? "phone.circle.fill" : "waveform.circle"
+    /// reads as "busy, all fine". `needsAttention` is a failed debrief or an unsaved recording
+    /// waiting to be recovered. Static so the ranking is testable without a scene.
+    nonisolated static func menuBarSymbol(phase: RecordingPhase, hasActiveJobs: Bool,
+                                          needsAttention: Bool, callDetected: Bool) -> String {
+        if case .recording = phase { return "record.circle.fill" }
+        if case .failed = phase { return "exclamationmark.circle" }
+        if hasActiveJobs { return "hourglass.circle" }
+        if needsAttention { return "exclamationmark.circle" }
+        return callDetected ? "phone.circle.fill" : "waveform.circle"
+    }
+
+    private var menuBarAccessibilityText: String {
+        if case .recording = env.coordinator.recordingPhase { return "Debrief, recording" }
+        return env.callDetected ? "Debrief, call detected" : "Debrief"
     }
 
     /// A word beside the glyph when a call is detected. The symbol swap alone
@@ -64,13 +90,16 @@ struct DebriefApp: App {
 private struct MenuBarLabel: View {
     let symbol: String
     let caption: String?
+    let accessibilityText: String
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Spacing.xs) {
             Image(systemName: symbol)
             if let caption { Text(caption) }
         }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityText)
             .onAppear { AppDelegate.openMainWindow = { openWindow(id: "main") } }
     }
 }

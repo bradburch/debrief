@@ -26,10 +26,10 @@ next run re-judges them); 1 when any coaching attempt failed; 2 when the run is 
 
 | flag | default | |
 |---|---|---|
-| `--models a,b` | `claude-sonnet-5-5,claude-haiku-5-5` | first → `baseline/`, then `v1/`, `v2/`… |
+| `--models a,b` | `claude-sonnet-5-6,claude-haiku-5-5` | first → `baseline/`, then `v1/`, `v2/`… |
 | `--reps N` | 5 | reps per (case, model) |
 | `--cases x,y*` | all | ids or globs |
-| `--judge-model ID` / `none` | `claude-opus-5-5` | |
+| `--judge-model ID` / `none` | `claude-opus-5-6` | |
 | `--judge-reps N` | 1 | judge reps 0..N-1 only |
 | `--concurrency N` | 4 | calls in flight |
 | `--timeout-s N` | 300 | hard wall-clock ceiling per call, retries included |

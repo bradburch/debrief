@@ -85,6 +85,8 @@ struct SessionsView: View {
                         .confirmationDialog(deleteTitle, isPresented: $confirmingDelete, titleVisibility: .visible) {
                             Button("Delete", role: .destructive, action: deleteSelected)
                             Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Saved audio and the exported Markdown file are deleted too. A recording whose transcript has gaps keeps its audio and comes back as an unsaved recording, to retry or discard. Audio kept by older versions of Debrief isn’t linked to a session and stays in the recordings folder.")
                         }
                         // `task(id:)`, not `onChange`: this List only exists once `rows` is
                         // non-empty, so on a Pipeline reveal it is built AFTER
@@ -138,6 +140,9 @@ struct SessionsView: View {
         // own job, and the next recording may already be running. The completion counter is
         // the signal that a session may have appeared (or failed to).
         .onReceive(env.coordinator.$finalizeCompletions) { _ in reload() }
+        // The two sweeps in Settings settle debriefs without a finalize.
+        .onChange(of: env.recoachProgress?.done) { reload() }
+        .onChange(of: env.isRetryingPending) { reload() }
         // Replaces a hand-rolled TextField in the sidebar. Same filter, standard place: the
         // search field belongs in the window's toolbar on macOS, not stacked above the list.
         .searchable(text: $filterText, prompt: "Filter by company")
@@ -170,10 +175,9 @@ struct SessionsView: View {
     }
 
     private func deleteSelected() {
-        for id in selection { try? env.db.deleteSession(id: id) }
+        env.deleteSessions(selection)
         selection = []
         reload()
-        env.refreshCompanies()
     }
 
     /// The shared `CoachingStatus.capsule` (DesignSystem.swift) — Queued / Writing… / Failed /
@@ -192,11 +196,11 @@ extension CoachingStatus {
         switch self {
         case .pending: return "Debrief queued…"
         case .running: return "Writing debrief…"
-        case .failed: return "Debrief failed — retry from Settings"
+        case .failed: return "No debrief yet"
         case .skipped: return "Practice round — transcript only"
         // Unreachable while a complete session has its feedback row, which is the point of
         // saying something rather than rendering an empty pane if that ever stops holding.
-        case .complete: return "No debrief for this session."
+        case .complete: return "No debrief for this session"
         }
     }
 }
@@ -246,7 +250,19 @@ struct SessionDetailView: View {
             roundTypes = env.prompts.availableRoundTypes()
             loadDimensionOrder()
         }
+        .onReceive(env.coordinator.$finalizeCompletions) { _ in refreshDetail() }
+        .onChange(of: env.recoachProgress?.done) { refreshDetail() }
+        .onChange(of: env.isRetryingPending) { refreshDetail() }
         .onDisappear { if let detail { commitRename(detail) } }  // criteria persists live via .onChange
+    }
+
+    /// Picks up a debrief written elsewhere (a finalize job or a Settings sweep) while this pane
+    /// is open. Touches `detail` only: reassigning `companyName` or `criteria` would wipe
+    /// whatever is being typed. A failed read keeps what is on screen.
+    private func refreshDetail() {
+        guard let fresh = try? env.db.sessionDetail(id: sessionId) else { return }
+        detail = fresh
+        if fresh.session.coachingStatus != .running { regenerateNote = nil }
     }
 
     private func loadDimensionOrder() {
@@ -378,7 +394,7 @@ struct SessionDetailView: View {
                     feedbackSections(f, tags: d.tags)
                 } else if d.session.coachingStatus == .skipped {
                     // Deliberate, not missing — say so, or it reads as a failure.
-                    placeholder("\(d.session.roundType.displayName) is transcript-only, so there's no debrief. "
+                    placeholder("\(d.session.roundType.displayName) is transcript-only, so there’s no debrief. "
                                 + "The transcript is on the right.",
                                 systemImage: "text.alignleft")
                 } else {
@@ -472,15 +488,14 @@ struct SessionDetailView: View {
                 }
             }
         }
-        .card(padding: Spacing.m)
+        .card()
     }
 
     @ViewBuilder
     private func feedbackSections(_ f: FeedbackRecord, tags: [String]) -> some View {
         if let advancement = f.advancementValue {
             VStack(alignment: .leading, spacing: Spacing.s) {
-                Text("Verdict").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    .textCase(.uppercase)
+                Text("Verdict").font(.subheadline).foregroundStyle(.secondary)
                 ScoreBadge(advancement: advancement,
                            overallScore: f.overallScore, style: .prominent)
                 if !f.advancementRationale.isEmpty {
@@ -528,12 +543,11 @@ struct SessionDetailView: View {
                 // judgement.
                 FlowLayout(spacing: Spacing.xs) {
                     ForEach(tags, id: \.self) { tag in
-                        Text(verbatim: dimensionDisplayName(tag)).font(.caption).foregroundStyle(.secondary)
-                            .padding(.horizontal, Spacing.s).padding(.vertical, 3)
-                            .background(.quaternary, in: Capsule())
+                        StatusCapsule(text: dimensionDisplayName(tag))
                     }
                 }
             }
+            .card()
         }
         // Above Highlights and the prose: what happens next is the most actionable thing
         // in a debrief, and it's what you come back for.
@@ -541,7 +555,7 @@ struct SessionDetailView: View {
                                                  from: f.processNotesJSON.data(using: .utf8)!),
            !notes.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionHeader("Process & next steps", systemImage: "signpost.right")
+                SectionHeader("Process & next steps")
                 // Index, not `t`: two notes can legitimately share a timestamp (the model
                 // quotes one moment twice), and a duplicate ForEach id drops rows and
                 // scrambles them.
@@ -555,8 +569,8 @@ struct SessionDetailView: View {
                                                       from: f.highlightsJSON.data(using: .utf8)!),
            !highlights.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionHeader("Highlights", systemImage: "star")
-                ForEach(highlights, id: \.t) { h in
+                SectionHeader("Highlights")
+                ForEach(Array(highlights.enumerated()), id: \.offset) { _, h in
                     timestampedRow(h)
                 }
             }
@@ -567,6 +581,7 @@ struct SessionDetailView: View {
             // Looser leading than body default: this is the one long-form read in the app.
             Text(LocalizedStringKey(f.proseDebrief))  // renders markdown
                 .textSelection(.enabled)
+                .confirmsLinks()
                 .lineSpacing(4)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -575,15 +590,9 @@ struct SessionDetailView: View {
                                                  from: f.actionItemsJSON.data(using: .utf8)!),
            !items.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionHeader("Action items", systemImage: "checklist")
+                SectionHeader("Action items")
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                        Image(systemName: "circle")
-                            .font(.caption2).foregroundStyle(.tint)
-                        Text(item)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
+                    BulletRow(text: item)
                 }
             }
             .card()
@@ -664,6 +673,7 @@ struct SessionDetailView: View {
                     // Scroll to the nearest segment at/after the highlight timestamp.
                     let dest = d.segments.first { $0.tStart >= target - 1 }?.tStart ?? target
                     withAnimation { proxy.scrollTo(dest, anchor: .top) }
+                    scrollTarget = nil  // so the same timestamp scrolls again on a second click
                 }
             }
         }
@@ -672,7 +682,7 @@ struct SessionDetailView: View {
 
     private func speakerKey(_ name: String, color: Color) -> some View {
         HStack(spacing: Spacing.xs) {
-            Circle().fill(color).frame(width: 7, height: 7)
+            Circle().fill(color).frame(width: 8, height: 8)
             Text(name).foregroundStyle(.secondary)
         }
     }
@@ -682,11 +692,11 @@ struct SessionDetailView: View {
         return HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
             Text(compactTimestamp(formatTimestamp(seg.tStart)))
                 .font(.caption).monospacedDigit()
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .frame(width: 52, alignment: .trailing)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 if showsSpeaker {
-                    Text(seg.speaker.rawValue)
+                    Text(isYou ? "You" : "Them")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(isYou ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                 }
@@ -716,7 +726,7 @@ private struct ScoreBar: View {
     let score: Int
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: Spacing.xs) {
             ForEach(1...5, id: \.self) { i in
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(i <= score ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary))

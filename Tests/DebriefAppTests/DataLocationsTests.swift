@@ -113,4 +113,15 @@ final class DataLocationsTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: k.desiredKey), desired.path) // desired preserved → retried next launch
         XCTAssertNotNil(defaults.string(forKey: k.errorKey)) // error recorded for Settings to show
     }
+
+    func testRestrictPermissionsTightensExistingAndSkipsMissing() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let missing = dir.appendingPathComponent("missing")
+        DataLocations.restrictPermissions([dir, missing])
+        XCTAssertEqual(try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o700)
+        XCTAssertFalse(fm.fileExists(atPath: missing.path))
+    }
 }

@@ -48,6 +48,7 @@ struct PlannedCallEditor: View {
     @State var draft: PlannedCallDraft
     @Environment(\.dismiss) private var dismiss
     @State private var roundTypes: [RoundType] = []
+    @State private var saveError: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -81,12 +82,18 @@ struct PlannedCallEditor: View {
             .formStyle(.grouped)
             Divider()
             HStack {
+                if let saveError { InlineMessage(text: saveError, kind: .error) }
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)   // Escape dismisses, as a sheet should
                 Button("Save") {
-                    env.savePlannedCall(draft)
-                    dismiss()
+                    do {
+                        try env.savePlannedCall(draft)
+                        dismiss()
+                    } catch {
+                        // Stay open: closing would throw away everything just typed.
+                        saveError = "Couldn’t save this call: \(error.localizedDescription)"
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -112,6 +119,7 @@ struct PlannedCallEditor: View {
 /// entry point for making one. Click a row to edit it, right-click to delete.
 struct PlannedCallsSection: View {
     @EnvironmentObject var env: AppEnvironment
+    @State private var deleting: PlannedCall?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
@@ -124,17 +132,12 @@ struct PlannedCallsSection: View {
                 .padding(.bottom, Spacing.xxs)
             ForEach(env.plannedCalls) { plan in
                 Button { env.planningCall = PlannedCallDraft(plan) } label: {
-                    HStack(spacing: Spacing.s) {
-                        Image(systemName: "calendar")
-                            .foregroundStyle(.tint)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: Spacing.xxs) {
-                            // Text(verbatim:) so a company name containing "%" isn't parsed as a
-                            // format specifier by LocalizedStringKey.
-                            Text(verbatim: plan.companyName).font(.callout.weight(.medium))
-                            Text("\(plan.roundType.displayName) · \(plan.scheduledDate.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                    VStack(alignment: .leading, spacing: Spacing.xxs) {
+                        // Text(verbatim:) so a company name containing "%" isn't parsed as a
+                        // format specifier by LocalizedStringKey.
+                        Text(verbatim: plan.companyName).font(.callout.weight(.medium))
+                        Text("\(plan.roundType.displayName) · \(plan.scheduledDate.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, Spacing.xs)
@@ -149,16 +152,24 @@ struct PlannedCallsSection: View {
                     Button { env.planningCall = PlannedCallDraft(plan) } label: {
                         Label("Edit…", systemImage: "pencil")
                     }
-                    Button(role: .destructive) {
-                        if let id = plan.id { env.deletePlannedCall(id: id) }
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+                    Button(role: .destructive) { deleting = plan } label: {
+                        Label("Delete…", systemImage: "trash")
                     }
                 }
             }
         }
-        .padding(.horizontal, Spacing.m)
-        .padding(.vertical, Spacing.m)
+        .padding(Spacing.m)
+        .confirmationDialog("Delete this planned call?",
+                            isPresented: Binding(get: { deleting != nil },
+                                                 set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible, presenting: deleting) { plan in
+            Button("Delete", role: .destructive) {
+                if let id = plan.id { env.deletePlannedCall(id: id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { plan in
+            Text("The \(plan.companyName) plan is removed, with its notes and grading criteria.")
+        }
         // The refresh lives on SessionsView, not here: this section is conditional on the
         // list being non-empty, so an `onAppear` of its own would never run in the one state
         // that needs it.

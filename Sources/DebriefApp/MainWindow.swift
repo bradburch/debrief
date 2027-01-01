@@ -39,7 +39,7 @@ struct MainWindow: View {
                 }
             }
         }
-        .frame(minWidth: 900, minHeight: 560)
+        .frame(minWidth: 1080, minHeight: 560)
         .toolbar { RecordingToolbarItems(env: env) }
         // Presented here, not in the views that open it: the menu-bar popover is a
         // MenuBarExtra window and can't reliably present a sheet of its own, so its
@@ -62,8 +62,8 @@ struct RecoachBar: View {
                 HStack(spacing: Spacing.m) {
                     ProgressView().controlSize(.small)
                     Text(progress.total == 0
-                         ? "Re-coaching debriefs…"
-                         : "Re-coaching debrief \(min(progress.done + 1, progress.total)) of \(progress.total)…")
+                         ? "Re-running debriefs…"
+                         : "Re-running debrief \(min(progress.done + 1, progress.total)) of \(progress.total)…")
                         .font(.callout)
                     if progress.total > 0 {
                         ProgressView(value: Double(progress.done), total: Double(progress.total))
@@ -91,14 +91,14 @@ struct RecordingToolbarItems: ToolbarContent {
             if case .recording(let started) = env.coordinator.recordingPhase {
                 HStack(spacing: Spacing.m) {
                     HStack(spacing: Spacing.xs) {
-                        Image(systemName: "record.circle.fill").symbolEffect(.pulse)
+                        Image(systemName: "record.circle.fill")
                         Text(started, style: .timer).monospacedDigit()
                     }
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.red)
                     .help("Recording — stop it from the bar below")
-                    ToolbarMeter(label: "You", level: env.coordinator.micLevel)
-                    ToolbarMeter(label: "Them", level: env.coordinator.systemLevel)
+                    ToolbarMeter(label: "You", stream: env.coordinator.micMeter)
+                    ToolbarMeter(label: "Them", stream: env.coordinator.systemMeter)
                 }
                 .padding(.horizontal, Spacing.s)
             } else {
@@ -113,7 +113,6 @@ struct RecordingToolbarItems: ToolbarContent {
                         .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderedProminent)   // the one thing to do while idle
-                .tint(.red)
             }
         }
     }
@@ -121,11 +120,11 @@ struct RecordingToolbarItems: ToolbarContent {
 
 private struct ToolbarMeter: View {
     let label: String
-    let level: Float
+    @ObservedObject var stream: StreamLevel
     var body: some View {
         HStack(spacing: Spacing.xs) {
             Text(label).font(.caption).foregroundStyle(.secondary)
-            LevelMeter(level: level, width: 56)  // same scaling as LevelRow — both use LevelMeter
+            LevelMeter(level: stream.value, width: 56)  // same scaling as LevelRow — both use LevelMeter
                 .accessibilityLabel("\(label) level")
         }
         .help("\(label) input level")
@@ -133,7 +132,7 @@ private struct ToolbarMeter: View {
 }
 
 /// What doesn't fit in the toolbar: the stop-form and stream warning while recording, a
-/// failed start, and finalize jobs. Renders nothing when none of those apply.
+/// failed start, unsaved recordings from a crash, and finalize jobs. Renders nothing when none of those apply.
 struct RecordingBar: View {
     @EnvironmentObject var env: AppEnvironment
 
@@ -147,7 +146,9 @@ struct RecordingBar: View {
     }
 
     var body: some View {
-        if isRecording || failure != nil || !env.coordinator.visibleFinalizeJobs.isEmpty {
+        let recoverable = env.recoverableSessions
+        if isRecording || failure != nil || !recoverable.isEmpty
+            || !env.coordinator.visibleFinalizeJobs.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.s) {
                 if isRecording {
                     if let warning = env.coordinator.streamWarning {
@@ -159,8 +160,20 @@ struct RecordingBar: View {
                 } else if let failure {
                     InlineMessage(text: failure, kind: .error, lineLimit: 3)
                 }
-                if !env.coordinator.visibleFinalizeJobs.isEmpty {
+                if !recoverable.isEmpty {
                     if isRecording || failure != nil { Divider() }
+                    // Side by side and scrolling, so several crashed recordings can't stack up
+                    // and push the tab below out of the window.
+                    ScrollView(.horizontal) {
+                        HStack(alignment: .top, spacing: Spacing.m) {
+                            ForEach(recoverable, id: \.self) { dir in
+                                RecoveryPrompt(dir: dir).frame(width: 420, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+                if !env.coordinator.visibleFinalizeJobs.isEmpty {
+                    if isRecording || failure != nil || !recoverable.isEmpty { Divider() }
                     FinalizeJobsSection()
                 }
             }

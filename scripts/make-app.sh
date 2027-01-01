@@ -43,10 +43,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>Debrief records the other participants on interview calls to transcribe and coach you. Audio stays on this Mac.</string>
     <!-- Required for EKEventStore.requestFullAccessToEvents() (CalendarEvents.swift) —
          without this key the request CRASHES instead of prompting. Read-only: Debrief
-         pre-fills a recording's company/round type/notes from your scheduled interviews,
-         entirely on-device, and never sends calendar data anywhere. -->
+         pre-fills a recording's company/round type/notes from your scheduled interviews.
+         The read is on-device, but pre-filled fields go to the coaching provider with the
+         transcript, so this string must not claim nothing leaves the Mac. -->
     <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>Debrief reads your calendar locally to pre-fill Company, Round type, and Notes from your scheduled interviews. Nothing is sent off this Mac.</string>
+    <string>Debrief reads your calendar on this Mac to pre-fill Company, Round type, and Notes. What you pre-fill is sent with the transcript to the AI provider you choose in Settings.</string>
 </dict></plist>
 PLIST
 # Sign with a STABLE identity so macOS TCC (mic/Screen Recording) grants survive

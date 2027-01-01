@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Debrief is a macOS menu-bar app that records interview calls locally, transcribes them on-device (WhisperKit), and generates coaching feedback via an LLM. `README.md` covers the product, privacy model, and first-run setup — read it for the "why." This file covers building and the non-obvious architecture.
 
-## Always delegate to subagents, at the right model strength
+## Delegating to subagents, at the right model strength
 
-**Dispatch work to subagents by default — every action, not just big ones.** Do it inline only when delegating genuinely costs more than it saves (a one-line edit to a file already open, answering from what's already on screen). When in doubt, delegate.
+**Delegate when the work splits into independent pieces big enough to repay a subagent's start-up reading:** audits of separate subsystems, a review by someone other than the author, a sweep across many files. Each subagent re-reads what it needs and returns a summary, so work directly when the task is a handful of tool calls, when it depends on context already in this session, or when two pieces would edit the same files.
 
-**Always set the strength explicitly.** Pass `model` and `effort` on every `Agent`/`Workflow` call rather than letting them inherit by accident — an unset tier is a silent default, not a decision. Getting it wrong is expensive both ways: a weak agent on a judgment call ships a confident wrong answer, and a strong agent on a mechanical sweep burns tokens for nothing.
+**When you do delegate, set the strength explicitly.** Pass `model` and `effort` on every `Agent`/`Workflow` call rather than letting them inherit by accident — an unset tier is a silent default, not a decision. Getting it wrong is expensive both ways: a weak agent on a judgment call ships a confident wrong answer, and a strong agent on a mechanical sweep burns tokens for nothing.
 
 **Send independent tasks in one message** so they run concurrently, and prefer `pipeline()` over barriers in workflows.
 
@@ -53,7 +53,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --skip Integ
 # One test case
 … swift test --filter TranscriptMergerTests
 
-# Real end-to-end WhisperKit test (downloads a CoreML model on first run)
+# Real end-to-end WhisperKit test (downloads the default CoreML model if it isn't cached)
 DEBRIEF_RUN_INTEGRATION=1 … swift test --filter WhisperIntegrationTests
 
 # Real Anthropic call — the ONLY check that the built JSON schema is one the API accepts
@@ -86,52 +86,11 @@ Three whole classes of bug in this app are invisible to `swift test`, and all th
 
 **The fastest capture diagnostic is the chunks already on disk.** Compare mic vs sys RMS across `~/Library/Application Support/Debrief/recordings/*` — the pattern instantly separates "capture is broken" (every session silent) from "this call type is excluded" (one session silent, twenty fine), and a full-length chunk of pure zeros is a different bug from a missing or short chunk. Item 16 of the checklist has a ready-to-paste script. Note `audioop` was **removed in Python 3.13**, so compute RMS with `array` + `math`, not the obvious one-liner.
 
-The UI is drivable — don't stop at "it builds." `Debrief` is a `MenuBarExtra` plus `Window(id: "main")`, so it launches with **zero windows**; open the main window with:
-
-```applescript
-tell application "Debrief" to activate
-delay 1
-tell application "System Events" to tell process "Debrief" to click menu item "Debrief" of menu 1 of menu bar item "Window" of menu bar 1
-```
-
-**The `activate` is load-bearing.** Without it the click reports success and the window
-count stays 0 — a silent no-op, not an error.
-
-Debrief is **not** `LSUIElement`: it has a Dock icon as well as the menu-bar item, so
-`tell process "Dock" to click UI element "Debrief" of list 1` opens the window too. Dropping
-that key did **not** make the `Window` scene open at launch — the app still starts at zero
-windows, which is why `AppDelegate.openMainWindow` is armed from the menu-bar *label* (the
-only view rendered from launch) rather than from `MainWindow`.
-
-Then drive it via System Events accessibility. Useful paths (macOS 15, verified):
-- sidebar tabs: `outline 1 of scroll area 1 of group 1 of splitter group 1 of group 1 of window 1` → `select row N` (1=Sessions, 2=Pipeline, 3=Trends, 4=Settings)
-- detail pane: `group 2 of splitter group 1 of group 1 of window 1`
-
-Two things that will waste your time here. **`window 1` is not always the main window**: an
-open MenuBarExtra popover is an `AXSystemDialog` that sorts ahead of it, so every path above
-silently resolves against the popover (`-1719`, "Invalid index") until you dismiss it — filter
-on `subrole is "AXStandardWindow"` if a popover might be up. And **toolbar items need a
-generous delay**: reading `toolbar 1 of window 1` within ~1.5s of a tab switch or a window
-reopen returns just the sidebar-toggle button, which reads exactly like "my `.toolbar` never
-rendered". Three seconds was enough; compare against a tab known to have items.
-
-AppleScript gotchas that cost real time: `right`, `st`, `line`, and other reserved words silently break scripts with confusing syntax errors; `entire contents` is flaky on large trees and returns empty rather than erroring — prefer explicit paths and `count of (groups of x)` style probes; compare a known-good state against the state under test rather than trusting one absolute reading.
-
-Driving the app for real (all verified the hard way): `tell application "Debrief" to activate` can silently fail mid-session (frontmost never changes, then everything throws -1719/-1728) — `tell application "System Events" to set frontmost of process "Debrief" to true` is reliable and also opens the main window via the reopen handler. AX reports **0 windows** while the app is not frontmost, so activate and act in the same script. **Do not `click` controls** — a click pair once stopped a recording *and* started a second one 0.65s later while leaving the target field untouched; `perform action "AXPress"` on a freshly resolved element is reliable. `set value of <text field>` updates only the AX value, not the SwiftUI binding (the value reads back but never lands) — focus the field and `keystroke` instead, then confirm via a rendered label. AX reads can lag ~5s, so take time claims from `manifest.json` or `log show`, never from what the script displayed.
-
-On the Settings pane specifically, `entire contents` **errors outright** (`-1700`, "can't make into type specifier"). What works is counting the Form's sections — `count of UI elements of scroll area 1 of group 2 of splitter group 1 of group 1 of window 1` returns one `group` per `Section`, so an added section is visible as the count changing. `screencapture` is not a fallback: the shell lacks Screen Recording, so it fails with "could not create image from display".
+The UI is drivable — don't stop at "it builds." The `drive-debrief-ui` skill has the AppleScript and accessibility paths and the gotchas that cost real time.
 
 ## Architecture
 
-Swift Package, no `.xcodeproj`. Four library targets + one executable; the executable is the only place they're wired together:
-
-```
-DebriefApp (SwiftUI menu-bar app, composition root)
-  ├─ CaptureKit     call detection, mic + system-audio recorders, WAV chunking
-  ├─ Transcriber    WhisperKit wrapper + two-stream transcript merge
-  ├─ CoachingEngine prompt assembly, LLM clients, coaching service
-  └─ Store          GRDB/SQLite schema, records, trend/pipeline queries
-```
+Swift Package, no `.xcodeproj`. Four library targets + one executable; the executable is the only place they're wired together (`Package.swift` lists the targets).
 
 Library targets depend only on `Store` (or nothing) and take injected protocols — no hardware or LLM concretions. `DebriefApp.AppEnvironment.live()` is the **composition root**: the single place concrete `WhisperTranscriber`, `MicRecorder`/`SystemAudioRecorder`, and the resolved `CoachingLLM` get injected. To test a unit without hardware, inject a fake at that boundary (see `RecordingCoordinatorTests`).
 
@@ -153,6 +112,7 @@ Audio is flushed to disk in ~30s WAV chunks *during* capture (`WavChunkWriter`).
 - **Concurrency contract: the exclusive resource is a session directory.** The lock is `claimedDirs: Set<String>`, keyed by directory UUID (`lastPathComponent` — never a raw URL, see `RecordingStore.unfinalizedSessions` on /var vs /private/var). Every entry point checks membership and inserts with **no `await` in between** — atomic because the coordinator is `@MainActor` — and `runFinalize`'s opening `defer` is the one release site, covering the zero-chunk early return too. `startRecording` claims `recordingPhase` the same way, before its first `await`. Never infer a claim from `finalizeJobs`: finished jobs stay in that array long after their claim is gone.
 - **Two sessions, one `mic-0000.wav`.** The per-chunk transcript cache is keyed by bare filename and lives on the live session, so it is passed **by value** into `runFinalize`, and every live-loop write is pinned to the session key it started on. Undo either and session A's "them" track comes back in session B's words — a silent content swap, not a crash. `RecordingCoordinatorTests` proves it with a transcriber that echoes the *directory*; a filename-echo fake passes vacuously.
 - `WhisperTranscriber` runs decodes through an explicit `SerialQueue`. Actor isolation is not enough — actors are reentrant, so B's live loop would otherwise run inside A's finalize on one pipeline.
+- **The speech model loads from disk first** (`WhisperTranscriber.load`), and touches the network only when a model file is missing; `SpeechModelUnavailable` is the error when that download fails. The completeness check is load-bearing: Core ML **segfaults** on a model folder missing `model.mil`, so an interrupted download would otherwise crash the app each time the model loads. WhisperKit comes from the `argmax-oss-swift` package (renamed from `WhisperKit` at 1.0). The model is a setting (`transcriptionModel`, `WhisperModel`) read once per launch at the composition root — not swapped live, because a switch mid-call to a model that can't be downloaded leaves half a transcript that still finalizes as a success.
 - The live transcription loop caches per-chunk results; `runFinalize` reuses that cache and only transcribes chunks not yet done (the final partial chunk, or — on recovery — all of them, since a fresh process has an empty cache).
 - Failures are scoped: a failed finalize lands on `job.failure`, never on `recordingPhase`, so one bad debrief can't stop you recording. Its directory must come *back* to the recovery banner, which is why that rescan is dispatched (`receive(on:)`) rather than run inside the `@Published` mutation — synchronously, the claim's `defer` hasn't fired yet and the dir still reads as active.
 - A crash between the session insert and `finalized: true` is caught by the session id stamped into `manifest.json`: recovery skips a dir whose stamped session **has a transcript**. Deliberately not "whose row exists" — a crash between the session insert and the segment insert leaves an empty row that the coaching sweeps skip for having no transcript, so filtering on the row alone would make that interview unreachable from every path at once. The compensation path un-stamps the manifest whether or not deleting the row succeeded.

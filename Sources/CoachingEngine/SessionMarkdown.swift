@@ -7,14 +7,15 @@ import Store
 /// columns using Highlight, which Store cannot import.
 public enum SessionMarkdown {
     public static func render(_ detail: SessionDetail) -> String {
+        beforeTranscript(detail) + transcript(detail)
+    }
+
+    /// Everything down to and including the transcript's heading.
+    static func beforeTranscript(_ detail: SessionDetail) -> String {
         let s = detail.session
         var out = "# \(detail.company.name) — \(s.roundType.displayName)\n\n"
 
-        let stamp = DateFormatter()
-        stamp.locale = Locale(identifier: "en_US_POSIX")
-        stamp.timeZone = TimeZone(identifier: "UTC")
-        stamp.dateFormat = "yyyy-MM-dd HH:mm"
-        out += "- Date: \(stamp.string(from: s.date))\n"
+        out += dateLine(s)
         out += "- Duration: \(s.durationSeconds / 60) min\n"
         if !s.contextNotes.isEmpty { out += "- Notes: \(s.contextNotes)\n" }
         if !s.customInstructions.isEmpty { out += "- Custom criteria: \(s.customInstructions)\n" }
@@ -53,19 +54,34 @@ public enum SessionMarkdown {
             }
         }
 
-        out += "## Transcript\n\n"
-        for seg in detail.segments {
-            out += "[\(formatTimestamp(seg.tStart))] \(seg.speaker.rawValue): \(seg.text)\n"
-        }
-        return out
+        return out + "## Transcript\n\n"
+    }
+
+    static func transcript(_ detail: SessionDetail) -> String {
+        detail.segments.map { "[\(formatTimestamp($0.tStart))] \($0.speaker.rawValue): \($0.text)\n" }.joined()
+    }
+
+    private static func utc(_ date: Date, _ format: String) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = format
+        return f.string(from: date)
+    }
+
+    /// The header's date line. Also how `CoachingService.deleteExports` recognises our own file.
+    static func dateLine(_ s: InterviewSession) -> String {
+        "- Date: \(utc(s.date, "yyyy-MM-dd HH:mm"))\n"
+    }
+
+    /// Whether `name` is an export of this session under any company or round name it has had.
+    static func isExportFilename(_ name: String, of s: InterviewSession) -> Bool {
+        guard let id = s.id else { return false }
+        return name.hasPrefix(utc(s.date, "yyyy-MM-dd") + "-") && name.hasSuffix("-\(id).md")
     }
 
     public static func filename(for detail: SessionDetail) -> String {
-        let day = DateFormatter()
-        day.locale = Locale(identifier: "en_US_POSIX")
-        day.timeZone = TimeZone(identifier: "UTC")
-        day.dateFormat = "yyyy-MM-dd"
-        let date = day.string(from: detail.session.date)
+        let date = utc(detail.session.date, "yyyy-MM-dd")
         let company = slug(detail.company.name)
         let round = detail.session.roundType.rawValue
         let id = detail.session.id ?? 0

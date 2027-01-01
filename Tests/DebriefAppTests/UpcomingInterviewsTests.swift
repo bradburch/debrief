@@ -218,6 +218,6 @@ final class ApplyUpcomingTests: XCTestCase {
             makeSystemRecorder: { FakeRecorder(writer: $0, seconds: 2) },
             recordingsRoot: root, chunkDuration: 1.0)
         return AppEnvironment(db: db, prompts: prompts, coaching: coaching,
-                              coordinator: coordinator, alerts: nil)
+                              coordinator: coordinator, alerts: nil, recordingsRoot: root)
     }
 }

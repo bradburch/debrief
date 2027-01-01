@@ -62,13 +62,28 @@ public struct FinalizeJob: Identifiable, Equatable, Sendable {
     public let company: String
     public internal(set) var status: String
     public internal(set) var progress: TranscribeProgress?
-    /// Non-nil only on a failed finalize; the audio is kept in `dir` when it is.
+    /// What went wrong, ready to show; the audio is kept in `dir` whenever this is non-nil.
+    /// Usually a finalize that failed outright. With a `sessionId` as well, the debrief landed
+    /// but part of the audio couldn't be transcribed.
     public internal(set) var failure: String?
     public internal(set) var sessionId: Int64?
     public internal(set) var isFinished = false
 }
 
 private let logger = Logger(subsystem: "com.debrief.app", category: "coordinator")
+
+/// One stream's displayed level, as its own observable object so that only a meter redraws
+/// when it moves. It changes ~10 times a second for as long as a recording runs; published
+/// from the coordinator, each of those changes re-rendered every view in the app, and that
+/// was most of what a recording cost in battery. Observe it from a meter view and nowhere else.
+@MainActor
+public final class StreamLevel: ObservableObject {
+    @Published public private(set) var value: Float = 0
+
+    fileprivate func show(_ level: Float) {
+        if level != value { value = level }
+    }
+}
 
 @MainActor
 public final class RecordingCoordinator: ObservableObject {
@@ -88,8 +103,15 @@ public final class RecordingCoordinator: ObservableObject {
         let sysRecorder: StreamRecorder
         var liveTask: Task<Void, Never>?
         var chunkTranscripts: [String: [TimedText]] = [:]  // chunk filename -> accurate segments
-        var micLevel: Float = 0
-        var systemLevel: Float = 0
+        let clock = StreamClock()
+        var streamWarning: String?
+        var transcribeProgress: TranscribeProgress?
+    }
+
+    /// When each of a live session's streams was last heard from. A reference type on purpose:
+    /// it is stamped on every audio buffer (~100/s), and as plain fields of `LiveSession` each
+    /// stamp would mutate the `@Published live` and so re-render the whole app.
+    private final class StreamClock {
         var lastMicAudio = Date()
         var lastSysAudio = Date()
         /// When the tap last called back *at all*, regardless of level — the basis for
@@ -98,8 +120,6 @@ public final class RecordingCoordinator: ObservableObject {
         /// reader with different semantics is how a later tweak for one master silently
         /// breaks the other, twice-shipped in this codebase.
         var lastSysLevelAt = Date()
-        var streamWarning: String?
-        var transcribeProgress: TranscribeProgress?
     }
 
     @Published public private(set) var recordingPhase: RecordingPhase = .idle
@@ -137,9 +157,7 @@ public final class RecordingCoordinator: ObservableObject {
     /// misconfigured. One attempt per open — close and reopen the popover to re-check after
     /// changing a permission, which is what the failure message tells you to do.
     private var monitorStartFailed = false
-    @Published private var monitorMicLevel: Float = 0
-    @Published private var monitorSystemLevel: Float = 0
-    /// When the system meter last heard from its tap, for `expireStaleLevels`. Only
+    /// When the monitor's system meter last heard from its tap, for `expireStaleLevels`. Only
     /// the system stream needs one: the mic is an AVAudioEngine tap that streams
     /// continuously, so a mic reading is never stale for want of callbacks — expiring it
     /// would be a chance to flicker "You" to zero on a slow input device, for no gain.
@@ -157,8 +175,14 @@ public final class RecordingCoordinator: ObservableObject {
     /// this whole surface exists to expose.
     @Published public private(set) var monitorFailure: String?
 
-    public var micLevel: Float { live?.micLevel ?? monitorMicLevel }
-    public var systemLevel: Float { live?.systemLevel ?? monitorSystemLevel }
+    /// What the two meters show, fed by the live recording or, while idle, by the monitor —
+    /// never both, since a recording releases the monitor before it opens its own streams.
+    public let micMeter = StreamLevel()
+    public let systemMeter = StreamLevel()
+    /// Plain reads of the meters. They publish nothing through this object, so a view that
+    /// used them would never update: give it the `StreamLevel` instead.
+    public var micLevel: Float { micMeter.value }
+    public var systemLevel: Float { systemMeter.value }
     public var streamWarning: String? { live?.streamWarning }
     /// Live-loop progress for the recording in flight. Finalize progress lives on the job.
     public var transcribeProgress: TranscribeProgress? { live?.transcribeProgress }
@@ -182,7 +206,7 @@ public final class RecordingCoordinator: ObservableObject {
     private let recordingsRoot: URL
     private let chunkDuration: TimeInterval
     private let deleteAudioOnSuccess: Bool
-    private let exportDirectory: @Sendable () -> URL?
+    let exportDirectory: @Sendable () -> URL?
 
     /// **The lock.** The exclusive resource is a session directory, not the app: exactly one
     /// flow at a time may transcribe, persist, or delete a given dir. Keyed by directory
@@ -248,7 +272,8 @@ public final class RecordingCoordinator: ObservableObject {
         var mic: StreamRecorder?
         var sys: StreamRecorder?
         do {
-            try FileManager.default.createDirectory(at: recordingsRoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: recordingsRoot, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             let dir = try RecordingStore.createSessionDirectory(root: recordingsRoot)
             let key = dir.lastPathComponent
             try RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: false), in: dir)
@@ -388,8 +413,7 @@ public final class RecordingCoordinator: ObservableObject {
         // a free slot and a stale generation rather than a half-torn-down pair.
         self.monitor = nil
         monitorGeneration &+= 1
-        monitorMicLevel = 0
-        monitorSystemLevel = 0
+        clearMeters()
         monitorSystemAt = nil
         try? await monitor.mic.stop()
         try? await monitor.sys.stop()
@@ -416,58 +440,61 @@ public final class RecordingCoordinator: ObservableObject {
     /// stale for want of callbacks: a quiet room is a low bar, not a latched one, and
     /// expiring it would only be a chance to flicker "You" to zero on a slow input device.
     public func expireStaleLevels(now: Date = Date(), after seconds: TimeInterval = 0.75) {
-        if let session = live, session.systemLevel != 0,
-           now.timeIntervalSince(session.lastSysLevelAt) > seconds {
-            live?.systemLevel = 0
-        }
-        if monitor != nil, monitorSystemLevel != 0, let at = monitorSystemAt,
-           now.timeIntervalSince(at) > seconds {
-            monitorSystemLevel = 0
-        }
+        guard let heardAt = live?.clock.lastSysLevelAt ?? monitorSystemAt,
+              now.timeIntervalSince(heardAt) > seconds else { return }
+        systemMeter.show(0)
+    }
+
+    private func clearMeters() {
+        micMeter.show(0)
+        systemMeter.show(0)
     }
 
     private func recordMonitorLevel(_ level: Float, stream: LevelStream, generation: Int) {
         // Pinned to the generation for the same reason a recording's callbacks are pinned to
         // its session key: a buffer already in flight when the monitor was torn down must
         // not leave a stale reading frozen on the meter.
-        guard monitorGeneration == generation, monitor != nil, shouldPublishLevel(stream) else { return }
-        switch stream {
-        case .mic: monitorMicLevel = level
-        case .system: monitorSystemLevel = level; monitorSystemAt = Date()
-        }
+        guard monitorGeneration == generation, monitor != nil else { return }
+        let now = Date()
+        if stream == .system { monitorSystemAt = now }
+        display(level, on: stream, now: now)
     }
 
     private enum LevelStream { case mic, system }
 
-    /// Level callbacks arrive once per audio buffer (~100/s per stream), and each one mutates
-    /// @Published state that AppEnvironment forwards app-wide — so unthrottled, every view
-    /// re-rendered ~100×/s during a recording (measured: ~60% CPU, main thread saturated,
-    /// accessibility reads timing out). A meter needs ~10 frames/s; the health timestamps
-    /// these also stamp are checked on a 10s timer, so 0.1s of slack is invisible to them.
-    /// Deliberately not @Published.
+    /// Level callbacks arrive once per audio buffer (~100/s on the system stream) and a meter
+    /// needs ~10 frames/s, so the rest are dropped here. Deliberately not @Published.
     private var lastLevelPublish: [LevelStream: Date] = [:]
 
-    private func shouldPublishLevel(_ stream: LevelStream, now: Date = Date()) -> Bool {
-        if let last = lastLevelPublish[stream], now.timeIntervalSince(last) < 0.1 { return false }
+    private func display(_ level: Float, on stream: LevelStream, now: Date) {
+        if let last = lastLevelPublish[stream], now.timeIntervalSince(last) < 0.1 { return }
         lastLevelPublish[stream] = now
-        return true
-    }
-
-    private func recordLevel(_ level: Float, stream: LevelStream, for key: String) {
-        guard live?.key == key, shouldPublishLevel(stream) else { return }
         switch stream {
-        case .mic:
-            live?.micLevel = level
-            if level > 0.001 { live?.lastMicAudio = Date() }
-        case .system:
-            live?.systemLevel = level
-            live?.lastSysLevelAt = Date()
-            if level > 0.001 { live?.lastSysAudio = Date() }
+        case .mic: micMeter.show(level)
+        case .system: systemMeter.show(level)
         }
     }
 
+    private func recordLevel(_ level: Float, stream: LevelStream, for key: String) {
+        guard let session = live, session.key == key else { return }
+        // Stamped for every buffer, before the display throttle: these answer "is audio
+        // arriving?", and a reading the meter skipped is still audio that arrived. Behind the
+        // throttle, a stream could be reported silent for 60s because of which buffers won.
+        let now = Date()
+        switch stream {
+        case .mic:
+            if level > 0.001 { session.clock.lastMicAudio = now }
+        case .system:
+            session.clock.lastSysLevelAt = now
+            if level > 0.001 { session.clock.lastSysAudio = now }
+        }
+        display(level, on: stream, now: now)
+    }
+
     private func startLiveTranscription(owner key: String) -> Task<Void, Never> {
-        Task { [weak self] in
+        // `.utility` keeps the decode's CPU work off the performance cores during a call. The
+        // one thing that waits for it, `stopAndFinalize`, raises its priority by awaiting it.
+        Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self else { return }
@@ -493,24 +520,36 @@ public final class RecordingCoordinator: ObservableObject {
             // Cache only on success; a thrown failure stays uncached so it is retried
             // (here on the next poll, and again at finalize). A successful-but-empty
             // result caches as [] and counts as done.
-            guard let segments = try? await transcriber.transcribe(wavURL: url) else { continue }
+            let segments: [TimedText]
+            do {
+                segments = try await transcriber.transcribe(wavURL: url)
+            } catch is SpeechModelUnavailable {
+                // Every other chunk would fail the same way, each after trying the download
+                // again. The next poll is soon enough, and finalize reports it if it lasts.
+                break
+            } catch {
+                continue
+            }
             guard live?.key == owner else { return }
             live?.chunkTranscripts[url.lastPathComponent] = segments
         }
         guard live?.key == owner else { return }
         let done = chunks.filter { live?.chunkTranscripts[$0.lastPathComponent] != nil }.count
-        live?.transcribeProgress = TranscribeProgress(done: done, total: chunks.count)
+        // Written only when it moved: this runs every 5s, and any write to `live` publishes.
+        let progress = TranscribeProgress(done: done, total: chunks.count)
+        if live?.transcribeProgress != progress { live?.transcribeProgress = progress }
     }
 
     public func checkStreamHealth(now: Date) {
         guard case .recording = recordingPhase, let session = live else {
-            live?.streamWarning = nil
+            if live?.streamWarning != nil { live?.streamWarning = nil }
             return
         }
         var warnings: [String] = []
-        if now.timeIntervalSince(session.lastMicAudio) > 60 { warnings.append("No audio on mic stream for 60s") }
-        if now.timeIntervalSince(session.lastSysAudio) > 60 { warnings.append("No audio on system stream for 60s") }
-        live?.streamWarning = warnings.isEmpty ? nil : warnings.joined(separator: " · ")
+        if now.timeIntervalSince(session.clock.lastMicAudio) > 60 { warnings.append("No audio on mic stream for 60s") }
+        if now.timeIntervalSince(session.clock.lastSysAudio) > 60 { warnings.append("No audio on system stream for 60s") }
+        let warning = warnings.isEmpty ? nil : warnings.joined(separator: " · ")
+        if session.streamWarning != warning { live?.streamWarning = warning }
     }
 
     /// Stops the recorders and queues the session's finalize, returning the job's id (nil if
@@ -559,6 +598,7 @@ public final class RecordingCoordinator: ObservableObject {
         let cache = live?.chunkTranscripts ?? session.chunkTranscripts
         recordingPhase = .idle
         live = nil
+        clearMeters()
         await session.liveTask?.value
 
         // After stop(), on-disk chunks and the writers' completedChunks are
@@ -714,9 +754,10 @@ public final class RecordingCoordinator: ObservableObject {
                 $0.status = "Transcribing…"
                 $0.progress = TranscribeProgress(done: 0, total: micChunks.count + sysChunks.count)
             }
-            let you = await transcribeStream(chunks: micChunks, cache: cache, jobId: jobId)
-            let them = await transcribeStream(chunks: sysChunks, cache: cache, jobId: jobId)
-            let lines = TranscriptMerger.merge(you: you, them: them)
+            let you = try await transcribeStream(chunks: micChunks, cache: cache, jobId: jobId)
+            let them = try await transcribeStream(chunks: sysChunks, cache: cache, jobId: jobId)
+            let failedChunks = you.failedChunks + them.failedChunks
+            let lines = TranscriptMerger.merge(you: you.segments, them: them.segments)
 
             updateJob(jobId) { $0.status = "Saving…" }
             let company = try db.fetchOrCreateCompany(named: metadata.company)
@@ -747,15 +788,28 @@ public final class RecordingCoordinator: ObservableObject {
             // interview it never saw.
             guard inserted > 0 else { throw FinalizeError.noSpeechInRecording }
             segmentsInserted = true
-            // `try?`, unlike the writes above: by this point the session and its transcript are
-            // in the database, which is the truth — the manifest is only a hint to the recovery
-            // scan, and the scan's own `sessionHasTranscript` filter already suppresses this
-            // directory whether or not the stamp lands. Throwing here would route into the
-            // catch, report a finished debrief as "Failed", and (with audio kept) offer the
-            // same interview for recovery again, inserting it twice.
-            try? RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: true,
-                                                    sessionId: session.id), in: dir)
-            if deleteAudioOnSuccess { try? RecordingStore.deleteSession(at: dir) }
+            var gaps: String?
+            if failedChunks == 0 {
+                // `try?`, unlike the writes above: by this point the session and its transcript are
+                // in the database, which is the truth — the manifest is only a hint to the recovery
+                // scan, and the scan's own `sessionHasTranscript` filter already suppresses this
+                // directory whether or not the stamp lands. Throwing here would route into the
+                // catch, report a finished debrief as "Failed", and (with audio kept) offer the
+                // same interview for recovery again, inserting it twice.
+                try? RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: true,
+                                                        sessionId: session.id), in: dir)
+                if deleteAudioOnSuccess { try? RecordingStore.deleteSession(at: dir) }
+            } else {
+                // What those chunks hold exists nowhere else now, so the audio stays whatever the
+                // keep-audio setting says, and the directory stays unfinalized with the stamp
+                // above. That pair is not offered for recovery while this session has its
+                // transcript, so the interview can't land twice, but is offered again once the
+                // session is deleted — the way to retry. Finalized, it would be removed along
+                // with the session instead.
+                let total = micChunks.count + sysChunks.count
+                logger.error("\(failedChunks, privacy: .public) of \(total, privacy: .public) chunks not transcribed; keeping \(dir.lastPathComponent, privacy: .public)")
+                gaps = "\(failedChunks) of \(total) pieces of audio couldn’t be transcribed, so this transcript has gaps. The audio is kept. To try again, delete this session, then recover the recording."
+            }
 
             updateJob(jobId) { $0.status = "Coaching…" }
             try? await coaching.coach(sessionId: session.id!)  // failure leaves session retryable
@@ -766,7 +820,7 @@ public final class RecordingCoordinator: ObservableObject {
                 try? coaching.exportSession(id: session.id!, to: exportDir)
             }
 
-            finishJob(jobId, sessionId: session.id, status: "Debriefed \(metadata.company)")
+            finishJob(jobId, sessionId: session.id, status: "Debriefed \(metadata.company)", failure: gaps)
             return session.id
         } catch {
             // If the session row was inserted but its segments never made it in,
@@ -787,38 +841,63 @@ public final class RecordingCoordinator: ObservableObject {
                 // transcript — would otherwise keep suppressing recovery of this directory.
                 try? RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: false), in: dir)
             }
+            // System errors end in a full stop and ours don't.
+            var reason = error.localizedDescription
+            if reason.hasSuffix(".") { reason.removeLast() }
             finishJob(jobId, sessionId: nil, status: "Failed",
-                      failure: "Finalize failed: \(error.localizedDescription). Audio kept at \(dir.path)")
+                      failure: "Couldn’t finish this debrief: \(reason). The audio is kept and can be recovered.")
             return nil
         }
     }
 
-    /// Build one stream's transcript, offsetting each chunk's segment times by its
-    /// position. Reuses the accurate result the live loop already cached; only
+    /// Build one stream's transcript, moving each chunk's segments to where that chunk
+    /// really begins (`RecordingStore.chunkStartTimes`, read from the files, so a live stop
+    /// and a recovery agree). Reuses the accurate result the live loop already cached; only
     /// transcribes chunks not yet cached (the final partial chunk, an un-polled tail,
-    /// or — on crash recovery — every chunk, since a fresh process has no cache).
+    /// or — on crash recovery — every chunk, since a fresh process has no cache). Cached
+    /// times are relative to their own chunk, so they take the same offset.
+    ///
+    /// A chunk that fails contributes no text and is counted, which is what keeps its audio
+    /// from being deleted; one that decodes to no speech is not a failure. An unusable speech
+    /// model throws instead: no chunk can succeed without it.
     private func transcribeStream(chunks: [URL], cache: [String: [TimedText]],
-                                  jobId: UUID) async -> [TimedText] {
+                                  jobId: UUID) async throws -> (segments: [TimedText], failedChunks: Int) {
+        // Before anything measures or decodes the chunks. The caller holds this directory's
+        // claim, so no recorder is still writing them. One that can't be repaired has to count
+        // as failed here, because the transcriber would call it a success with nothing in it.
+        let unreadable = Set(chunks.filter { url in
+            do { try RecordingStore.repairHeader(ofChunk: url); return false } catch {
+                logger.error("could not repair \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
+                return true
+            }
+        })
         var all: [TimedText] = []
-        for (index, url) in chunks.enumerated() {
-            let offset = Double(index) * chunkDuration
-            let segments: [TimedText]
+        var failedChunks = 0
+        let offsets = RecordingStore.chunkStartTimes(chunks, nominalDuration: chunkDuration)
+        for (url, offset) in zip(chunks, offsets) {
+            var segments: [TimedText] = []
             if let cached = cache[url.lastPathComponent] {
                 segments = cached
-            } else if let fresh = try? await transcriber.transcribe(wavURL: url) {
-                segments = fresh
+            } else if unreadable.contains(url) {
+                failedChunks += 1
             } else {
-                // ponytail: base.en fallback removed. A chunk that fails the accurate
-                // model both live and here yields empty text; failures are correlated
-                // (same audio/lib), so this is rare. Upgrade path: re-add a lighter
-                // fallback model only if empties show up in practice.
-                segments = []
+                do {
+                    segments = try await transcriber.transcribe(wavURL: url)
+                } catch let error as SpeechModelUnavailable {
+                    throw error
+                } catch {
+                    // ponytail: base.en fallback removed. Failures are correlated (same
+                    // audio/lib), so this is rare. Upgrade path: re-add a lighter fallback
+                    // model only if gaps show up in practice.
+                    logger.error("could not transcribe \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
+                    failedChunks += 1
+                }
             }
             all += segments.map { TimedText(start: $0.start + offset, text: $0.text) }
             updateJob(jobId) { job in
                 job.progress = job.progress.map { TranscribeProgress(done: $0.done + 1, total: $0.total) }
             }
         }
-        return all
+        return (all, failedChunks)
     }
 }

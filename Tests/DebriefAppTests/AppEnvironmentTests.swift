@@ -10,13 +10,21 @@ import Transcriber
 // Regression test for the nested-ObservableObject gap: AppEnvironment wraps a
 // `coordinator: RecordingCoordinator` (a plain `let`, not @Published), so
 // SwiftUI views observing AppEnvironment never see coordinator's own
-// @Published changes (phase, micLevel, systemLevel, streamWarning) unless
-// AppEnvironment forwards coordinator.objectWillChange into its own.
+// @Published changes (phase, jobs, streamWarning) unless AppEnvironment forwards
+// coordinator.objectWillChange into its own. The level meters are deliberately
+// not part of that: see LevelRedrawTests.
 final class FakeAlerts: CallAlerting {
     var detectedCount = 0
     var clearCount = 0
     func callDetected() { detectedCount += 1 }
     func clear() { clearCount += 1 }
+}
+
+private struct FailingLLM: CoachingLLM {
+    func generateCoaching(systemPrompt: String, userMessage: String,
+                          dimensions: [String]) async throws -> CoachingResult {
+        throw ClaudeError.httpStatus(401, body: "")
+    }
 }
 
 @MainActor
@@ -122,6 +130,43 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertEqual(sessions.count, 1)
         XCTAssertEqual(sessions.first?.companyName, "Acme")
         XCTAssertEqual(env.recordCompany, "", "metadata should clear after auto-stop, like manual stop")
+    }
+
+    /// A stored id matching no picker tag shows a blank picker, so `init` must have mapped it
+    /// before Settings can render.
+    func testLaunchUpgradesSupersededStoredModels() throws {
+        let d = UserDefaults.standard
+        defer { ["coachingModel", "claudeCLIModel"].forEach(d.removeObject) }
+        d.set("claude-sonnet-5-5", forKey: "coachingModel")
+        d.set("claude-opus-5-5", forKey: "claudeCLIModel")
+        _ = try makeEnv(db: .inMemory())
+        XCTAssertEqual(AppEnvironment.resolveModel(), "claude-sonnet-5-6")
+        XCTAssertEqual(d.string(forKey: "claudeCLIModel"), "claude-opus-5-6")
+
+        // Current ids and hand-typed CLI aliases are left alone; an unset key stays unset.
+        d.removeObject(forKey: "coachingModel")
+        d.set("opus", forKey: "claudeCLIModel")
+        AppEnvironment.upgradeStoredModels()
+        XCTAssertNil(d.string(forKey: "coachingModel"))
+        XCTAssertEqual(d.string(forKey: "claudeCLIModel"), "opus")
+    }
+
+    /// Fails at the next model bump if a successor in the table is itself no longer offered.
+    func testSupersededModelsMapOntoOfferedOnes() {
+        let offered = Set(SettingsView.modelOptions.map(\.id))
+        XCTAssertTrue(offered.contains(AnthropicClient.defaultModel))
+        XCTAssertTrue(offered.isSuperset(of: AppEnvironment.supersededModels.values))
+        XCTAssertTrue(offered.isDisjoint(with: AppEnvironment.supersededModels.keys))
+    }
+
+    func testTranscriptionModelDefaultsToSmallAndHonoursTheSetting() {
+        let d = UserDefaults(suiteName: "transcription-model-tests")!
+        defer { d.removePersistentDomain(forName: "transcription-model-tests") }
+        XCTAssertEqual(AppEnvironment.resolveTranscriptionModel(in: d), .accurate)
+        d.set(WhisperModel.large.rawValue, forKey: "transcriptionModel")
+        XCTAssertEqual(AppEnvironment.resolveTranscriptionModel(in: d), .large)
+        d.set("no-such-model", forKey: "transcriptionModel")
+        XCTAssertEqual(AppEnvironment.resolveTranscriptionModel(in: d), .accurate)
     }
 
     func testResolveLLMDispatchesOnProvider() {
@@ -250,6 +295,78 @@ final class AppEnvironmentTests: XCTestCase {
         try await waitUntil("a failed finalize left its audio unreachable from the recovery prompt") {
             env.recoverableSessions == [dir]
         }
+    }
+
+    /// With no usable speech model the reason has to reach the user — "check the mic" sends
+    /// them after the wrong thing — and the interview has to stay recoverable, by both ways in.
+    func testMissingSpeechModelFailsTheFinalizeAndKeepsTheRecordingRecoverable() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot()
+        let transcriber = ScriptedTranscriber(modelMissing: true)
+        let env = try makeEnv(db: db, root: root, transcriber: transcriber)
+        func assertFailed(_ path: String) async throws -> URL {
+            await env.coordinator.awaitAllFinalizes()
+            let job = try XCTUnwrap(env.coordinator.finalizeJobs.last)
+            let failure = try XCTUnwrap(job.failure, path)
+            XCTAssertTrue(failure.contains(try XCTUnwrap(ScriptedTranscriber.noModel.errorDescription)), "\(path): \(failure)")
+            XCTAssertNil(job.sessionId, path)
+            XCTAssertTrue(env.coordinator.activeDirs.isEmpty, "\(path): claim not released")
+            XCTAssertTrue(try db.allSessionSummaries().isEmpty, path)
+            XCTAssertNil(try db.findCompany(named: "Acme"), path)
+            try await waitUntil("\(path): audio not offered for recovery") { env.recoverableSessions.count == 1 }
+            XCTAssertEqual(RecordingStore.chunkURLs(in: env.recoverableSessions[0], prefix: "mic").count, 2, path)
+            return env.recoverableSessions[0]
+        }
+
+        await env.startRecording()
+        env.recordCompany = "Acme"
+        await env.stopAndDebrief()
+        let dir = try await assertFailed("live stop")
+
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        XCTAssertTrue(env.recoverableSessions.isEmpty)
+        _ = try await assertFailed("recovery")
+
+        transcriber.heal()
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        await env.coordinator.awaitAllFinalizes()
+        XCTAssertNotNil(env.coordinator.finalizeJobs.last?.sessionId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    /// The life of a recording kept because part of it couldn't be transcribed. It must not be
+    /// offered while its session exists (recovering it would add the interview twice), nor be
+    /// swept at launch, nor go with the session when that is deleted: deleting it is how the
+    /// audio comes back for another try.
+    func testAPartlyTranscribedRecordingIsRetriedByDeletingItsSession() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot()
+        let transcriber = ScriptedTranscriber(failing: ["sys-0000.wav"])
+        let env = try makeEnv(db: db, root: root, transcriber: transcriber)
+        let dir = try seedOrphanDir(root: root)
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
+        await env.coordinator.awaitAllFinalizes()
+        let id = try XCTUnwrap(env.coordinator.finalizeJobs.last?.sessionId)
+        env.refreshRecoverables()
+        XCTAssertTrue(env.recoverableSessions.isEmpty, "would add the same interview twice")
+
+        let relaunched = try makeEnv(db: db, root: root, transcriber: transcriber)
+        XCTAssertTrue(relaunched.recoverableSessions.isEmpty)
+        XCTAssertEqual(RecordingStore.chunkURLs(in: dir, prefix: "sys").count, 1, "the launch sweep took it")
+
+        relaunched.deleteSessions([id])
+        XCTAssertEqual(relaunched.recoverableSessions, [dir])
+        XCTAssertEqual(RecordingStore.directoriesPendingDeletion(root: root), [])
+        _ = try makeEnv(db: db, root: root, transcriber: transcriber)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path), "the launch sweep took it")
+
+        transcriber.heal()
+        await relaunched.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
+        await relaunched.coordinator.awaitAllFinalizes()
+        let retried = try XCTUnwrap(relaunched.coordinator.finalizeJobs.last?.sessionId)
+        XCTAssertEqual(try XCTUnwrap(db.sessionDetail(id: retried)).segments.count, 2)
+        XCTAssertEqual(try db.allSessionSummaries().count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
     }
 
     /// Recovery skips a directory whose transcript already landed — but a session ROW alone
@@ -528,7 +645,7 @@ final class AppEnvironmentTests: XCTestCase {
         var draft = PlannedCallDraft(plan)
         draft.customInstructions = "Grade on API design."
         try db.deletePlannedCall(id: XCTUnwrap(plan.id))   // the call ran and finalized meanwhile
-        env.savePlannedCall(draft)
+        try env.savePlannedCall(draft)
 
         let saved = try XCTUnwrap(env.plannedCalls.first)
         XCTAssertEqual(env.plannedCalls.count, 1)
@@ -570,17 +687,84 @@ final class AppEnvironmentTests: XCTestCase {
         var draft = PlannedCallDraft()
         draft.companyName = "Acme"
         draft.roundType = .behavioral
-        env.savePlannedCall(draft)
+        try env.savePlannedCall(draft)
         XCTAssertEqual(env.plannedCalls.map(\.companyName), ["Acme"])
 
         var edit = PlannedCallDraft(try XCTUnwrap(env.plannedCalls.first))
         edit.companyName = "Acme Corp"
-        env.savePlannedCall(edit)
+        try env.savePlannedCall(edit)
         XCTAssertEqual(env.plannedCalls.map(\.companyName), ["Acme Corp"])
         XCTAssertEqual(env.plannedCalls.count, 1, "editing a plan must update it, not add a second")
 
         env.deletePlannedCall(id: try XCTUnwrap(env.plannedCalls.first?.id))
         XCTAssertTrue(env.plannedCalls.isEmpty)
+    }
+
+    /// The sheet closes only when this returns, so a failed write has to throw, not just log.
+    func testAFailedPlannedCallSaveThrows() throws {
+        let db = try AppDatabase.inMemory()
+        let env = try makeEnv(db: db)
+        try db.dbWriter.write { try $0.execute(sql: "DROP TABLE plannedCall") }
+        var draft = PlannedCallDraft()
+        draft.companyName = "Acme"
+        XCTAssertThrowsError(try env.savePlannedCall(draft))
+    }
+
+    private func insertPendingSession(_ db: AppDatabase) throws -> Int64 {
+        let company = try db.fetchOrCreateCompany(named: "Acme")
+        let id = try XCTUnwrap(db.insertSession(.init(
+            id: nil, companyId: company.id!, roundType: .behavioral, date: Date(),
+            durationSeconds: 60, contextNotes: "", coachingStatus: .pending)).id)
+        try db.insertSegments([.init(id: nil, sessionId: id, speaker: .you, tStart: 0, text: "hello there")])
+        return id
+    }
+
+    /// The sweep outlives the Settings tab, and the two sweeps must never run together: the
+    /// second to reach a session bails on its claim and reports it as handled.
+    func testRetrySweepPublishesItsStateAndExcludesTheRerun() async throws {
+        let db = try AppDatabase.inMemory()
+        let env = try makeEnv(db: db)
+        let id = try insertPendingSession(db)
+
+        env.startRetryPending()
+        XCTAssertTrue(env.isRetryingPending)
+        env.startRecoach()
+        XCTAssertFalse(env.isRecoaching, "a re-run started on top of a retry sweep")
+
+        try await waitUntil("the retry sweep never finished") { !env.isRetryingPending }
+        XCTAssertEqual(env.retryOutcome?.isProblem, false)
+        XCTAssertEqual(try db.sessionDetail(id: id)?.session.coachingStatus, .complete)
+
+        env.startRecoach()
+        XCTAssertTrue(env.isRecoaching)
+        env.startRetryPending()
+        XCTAssertFalse(env.isRetryingPending, "a retry sweep started on top of a re-run")
+        try await waitUntil("the re-run never finished") { !env.isRecoaching }
+    }
+
+    func testRetrySweepReportsFailures() async throws {
+        let db = try AppDatabase.inMemory()
+        let env = try makeEnv(db: db)
+        env.applyLLM(FailingLLM())
+        _ = try insertPendingSession(db)
+
+        env.startRetryPending()
+        try await waitUntil("the retry sweep never finished") { !env.isRetryingPending }
+        XCTAssertEqual(env.retryOutcome?.isProblem, true)
+        XCTAssertEqual(env.retryOutcome?.text, "1 failed — see the sessions list")
+    }
+
+    func testMenuBarSymbolRanking() {
+        func symbol(_ phase: RecordingPhase, jobs: Bool = false, attention: Bool = false,
+                    call: Bool = false) -> String {
+            DebriefApp.menuBarSymbol(phase: phase, hasActiveJobs: jobs, needsAttention: attention, callDetected: call)
+        }
+        XCTAssertEqual(symbol(.recording(started: Date()), jobs: true, attention: true, call: true), "record.circle.fill")
+        XCTAssertEqual(symbol(.failed(message: "x"), jobs: true), "exclamationmark.circle")
+        XCTAssertEqual(symbol(.idle, jobs: true, attention: true, call: true), "hourglass.circle")
+        XCTAssertEqual(symbol(.idle, attention: true, call: true), "exclamationmark.circle")
+        XCTAssertEqual(symbol(.idle, call: true), "phone.circle.fill")
+        XCTAssertEqual(symbol(.idle), "waveform.circle")
     }
 
     func testCallStartWhileRecordingDoesNotPostAlert() async throws {
@@ -594,5 +778,179 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertTrue(env.callDetected)
         XCTAssertEqual(alerts.detectedCount, 0, "no Record pop-up while already recording")
         _ = await env.coordinator.stopAndAwait(metadata: .init(company: "X", roundType: .behavioral, notes: ""))
+    }
+
+    // MARK: - Deleting a session
+
+    /// Coordinator that keeps audio and exports to `exportDir`, as a user with both on has.
+    private func makeKeepingEnv(db: AppDatabase, root: URL, exportDir: URL,
+                                llm: CoachingLLM = OKStubLLM()) throws -> AppEnvironment {
+        let prompts = PromptStore(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString))
+        try prompts.ensureDefaults()
+        let coaching = CoachingService(db: db, prompts: prompts, llm: llm)
+        let coordinator = RecordingCoordinator(
+            db: db, coaching: coaching, transcriber: FakeTranscriber(textForChunk: "final"),
+            makeMicRecorder: { FakeRecorder(writer: $0, seconds: 1) },
+            makeSystemRecorder: { FakeRecorder(writer: $0, seconds: 1) },
+            recordingsRoot: root, chunkDuration: 1.0, deleteAudioOnSuccess: false,
+            exportDirectory: { exportDir })
+        return AppEnvironment(db: db, prompts: prompts, coaching: coaching, coordinator: coordinator,
+                              recordingsRoot: root)
+    }
+
+    /// Runs through a real finalize, so the stamp and start time being matched are the ones
+    /// `runFinalize` writes and not a fixture's idea of them.
+    func testDeletingASessionRemovesItsAudioAndExportOnly() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot(), exportDir = try makeRoot()
+        let env = try makeKeepingEnv(db: db, root: root, exportDir: exportDir)
+        var ids: [Int64] = [], dirs: [URL] = []
+        for company in ["Acme", "Globex"] {
+            let dir = try seedOrphanDir(root: root)
+            await env.recover(dir, metadata: .init(company: company, roundType: .technical, notes: ""))
+            await env.coordinator.awaitAllFinalizes()
+            ids.append(try XCTUnwrap(env.coordinator.finalizeJobs.last?.sessionId))
+            dirs.append(dir)
+        }
+        let fm = FileManager.default
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: exportDir.path).count, 2)
+
+        env.deleteSessions([ids[0]])
+
+        XCTAssertNil(try db.sessionDetail(id: ids[0]))
+        XCTAssertFalse(fm.fileExists(atPath: dirs[0].path))
+        XCTAssertNotNil(try db.sessionDetail(id: ids[1]))
+        XCTAssertTrue(fm.fileExists(atPath: dirs[1].path), "another session's audio was deleted")
+        let exports = try fm.contentsOfDirectory(atPath: exportDir.path)
+        XCTAssertEqual(exports.count, 1)
+        XCTAssertTrue(exports[0].contains("globex"))
+    }
+
+    /// While a debrief is still being written the directory is claimed, so its audio must
+    /// survive the delete and go only once the claim is released.
+    func testDeletingWhileClaimedWaitsForTheFinalize() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot(), exportDir = try makeRoot()
+        let gate = GatedLLM()
+        let env = try makeKeepingEnv(db: db, root: root, exportDir: exportDir, llm: gate)
+        let dir = try seedOrphanDir(root: root)
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
+        try await waitUntil("coaching never started") { gate.started }
+        let id = try XCTUnwrap(RecordingStore.readManifest(in: dir)?.sessionId)
+        func exports() throws -> Int { try FileManager.default.contentsOfDirectory(atPath: exportDir.path).count }
+        try env.coaching.exportSession(id: id, to: exportDir)
+        XCTAssertEqual(try exports(), 1)
+
+        env.deleteSessions([id])
+        XCTAssertNil(try db.sessionDetail(id: id))
+        XCTAssertEqual(try exports(), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path), "deleted a claimed directory")
+        XCTAssertEqual(RecordingStore.directoriesPendingDeletion(root: root), [dir],
+                       "quitting now would orphan the audio")
+
+        gate.open()
+        try await waitUntil("audio was never removed") { !FileManager.default.fileExists(atPath: dir.path) }
+        XCTAssertEqual(try exports(), 0, "the finalize still running exported the deleted session again")
+    }
+
+    /// The next launch finishes a deletion a quit cut short, and touches nothing else. The
+    /// database here is empty, as a new or relocated one is, so every stamped directory is
+    /// missing its row: only the marker may decide.
+    func testLaunchRemovesOnlyAudioMarkedForDeletion() async throws {
+        let root = try makeRoot()
+        func seed(finalized: Bool, marked: Bool) throws -> URL {
+            let dir = try seedOrphanDir(root: root)
+            try RecordingStore.writeManifest(.init(startedAt: Date(), finalized: finalized, sessionId: 1), in: dir)
+            if marked { try RecordingStore.markForDeletion(dir) }
+            return dir
+        }
+        let marked = try seed(finalized: true, marked: true)
+        let unmarked = try seed(finalized: true, marked: false)
+        let unfinalized = try seed(finalized: false, marked: true)
+
+        _ = try makeEnv(db: try AppDatabase.inMemory(), root: root)
+
+        let fm = FileManager.default
+        XCTAssertFalse(fm.fileExists(atPath: marked.path), "deleted session's audio survived a launch")
+        for dir in [unmarked, unfinalized] {
+            XCTAssertEqual(RecordingStore.chunkURLs(in: dir, prefix: "mic").count, 1, "audio lost")
+        }
+    }
+
+    /// `live()` itself can't run here (real folders, notification centre); this is the part of
+    /// it that opens the stores, on folders an earlier version left readable by everyone.
+    func testLaunchMakesExistingFoldersPrivate() throws {
+        let fm = FileManager.default
+        let support = try makeRoot()
+        let loc = DataLocations.Resolved(audio: support.appendingPathComponent("recordings"),
+                                         db: support.appendingPathComponent("db"),
+                                         prompts: support.appendingPathComponent("prompts"))
+        let dirs = [support, loc.audio, loc.db, loc.prompts]
+        for dir in dirs {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+
+        _ = try AppEnvironment.openStores(at: loc, supportRoot: support)
+
+        for dir in dirs {
+            XCTAssertEqual(try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o700, dir.lastPathComponent)
+        }
+    }
+
+    /// A directory that never reached `finalized: true` is recovery's, even if it is stamped
+    /// with the deleted session: it must be offered, not destroyed.
+    func testDeletingLeavesAnUnfinalizedDirectoryForRecovery() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot()
+        let env = try makeKeepingEnv(db: db, root: root, exportDir: try makeRoot())
+        let dir = try seedOrphanDir(root: root)
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
+        await env.coordinator.awaitAllFinalizes()
+        var manifest = try XCTUnwrap(RecordingStore.readManifest(in: dir))
+        manifest.finalized = false
+        try RecordingStore.writeManifest(manifest, in: dir)
+        env.refreshRecoverables()
+        XCTAssertTrue(env.recoverableSessions.isEmpty)
+
+        env.deleteSessions([try XCTUnwrap(manifest.sessionId)])
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
+        XCTAssertEqual(env.recoverableSessions, [dir])
+    }
+
+    // MARK: - Unencrypted base URL
+
+    func testOnlyPlainHTTPToAnotherHostIsFlagged() {
+        for url in ["http://192.168.1.20:11434/v1", "HTTP://studio.local:1234/v1", "http://127.evil.com/v1"] {
+            XCTAssertTrue(AppEnvironment.sendsUnencrypted(baseURL: url), url)
+        }
+        for url in ["http://localhost:11434/v1", "http://127.0.0.1:1234/v1", "http://[::1]:11434/v1",
+                    "https://api.deepseek.com/v1", "", "not a url"] {
+            XCTAssertFalse(AppEnvironment.sendsUnencrypted(baseURL: url), url)
+        }
+    }
+
+    func testOnlyWebLinksCanBeOpened() {
+        XCTAssertTrue(isWebLink(URL(string: "HTTPS://example.com")!))
+        for s in ["file:///etc/passwd", "x-apple.systempreferences:x", "javascript:alert(1)", "foo"] {
+            XCTAssertFalse(isWebLink(URL(string: s)!), s)
+        }
+    }
+}
+
+/// Holds its debrief until opened, so a test can act while the session's directory is claimed.
+private final class GatedLLM: CoachingLLM, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _started = false, _open = false
+    var started: Bool { lock.withLock { _started } }
+    func open() { lock.withLock { _open = true } }
+    func generateCoaching(systemPrompt: String, userMessage: String,
+                          dimensions: [String]) async throws -> CoachingResult {
+        lock.withLock { _started = true }
+        while !lock.withLock({ _open }) { try await Task.sleep(nanoseconds: 2_000_000) }
+        return try await OKStubLLM().generateCoaching(systemPrompt: systemPrompt, userMessage: userMessage,
+                                                      dimensions: dimensions)
     }
 }

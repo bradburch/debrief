@@ -36,8 +36,14 @@ public final class WavChunkWriter {
     private var currentFile: AVAudioFile?
     private var currentIndex = 0
     private var framesInCurrentChunk: AVAudioFramePosition = 0
+    /// One resampler for the whole stream, never restarted between buffers. Capture arrives in
+    /// small buffers that don't divide into 16 kHz (the tap's 512 frames are 170.67), so a
+    /// converter flushed and reset per buffer rounds every one of them up: the system track
+    /// ran 0.195% long, 12s in a 100-minute call, and "Them" drifted late against "You".
+    /// The cost of keeping it is that it holds back the end of each buffer until the next one
+    /// arrives; `drainConverter` collects that at `finish()` and when the input format changes.
     private var converter: AVAudioConverter?
-    private var converterInputFormat: AVAudioFormat?
+    private var inputFormat: AVAudioFormat?
 
     public init(directory: URL, prefix: String, chunkDuration: TimeInterval = 30) throws {
         self.directory = directory
@@ -46,15 +52,27 @@ public final class WavChunkWriter {
     }
 
     public func append(_ buffer: AVAudioPCMBuffer) throws {
-        let converted = try convertTo16kMono(buffer)
-        if currentFile == nil { try openNextChunk() }
-        try currentFile!.write(from: converted)
-        framesInCurrentChunk += AVAudioFramePosition(converted.frameLength)
-        if framesInCurrentChunk >= chunkFrames { try rollChunk() }
+        if buffer.format != inputFormat { try switchInput(to: buffer.format) }
+        if let converter {
+            try write(convert(buffer, with: converter))
+        } else {
+            try write(buffer)  // already in the on-disk format
+        }
     }
 
     public func finish() throws {
-        if currentFile != nil { try rollChunk() }
+        // Deferred so the chunk is closed, and its header written, even if the tail can't be.
+        defer { rollChunk() }
+        try drainConverter()
+    }
+
+    private func write(_ pcm: AVAudioPCMBuffer) throws {
+        // A drain with nothing left, or a tiny buffer held back whole, must not open an empty chunk.
+        guard pcm.frameLength > 0 else { return }
+        if currentFile == nil { try openNextChunk() }
+        try currentFile!.write(from: pcm)
+        framesInCurrentChunk += AVAudioFramePosition(pcm.frameLength)
+        if framesInCurrentChunk >= chunkFrames { rollChunk() }
     }
 
     private func openNextChunk() throws {
@@ -64,7 +82,7 @@ public final class WavChunkWriter {
         framesInCurrentChunk = 0
     }
 
-    private func rollChunk() throws {
+    private func rollChunk() {
         guard let file = currentFile else { return }
         let url = file.url
         currentFile = nil  // AVAudioFile flushes/closes on dealloc
@@ -72,63 +90,77 @@ public final class WavChunkWriter {
         currentIndex += 1
     }
 
-    private func convertTo16kMono(_ buffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
-        if buffer.format == CaptureAudio.format { return buffer }
-        if converter == nil || converterInputFormat != buffer.format {
-            converter = AVAudioConverter(from: buffer.format, to: CaptureAudio.format)
-            converterInputFormat = buffer.format
+    private func switchInput(to format: AVAudioFormat) throws {
+        try drainConverter()
+        if format != CaptureAudio.format {
+            guard let fresh = AVAudioConverter(from: format, to: CaptureAudio.format) else {
+                throw NSError(domain: "WavChunkWriter", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "No converter for \(format)"])
+            }
+            converter = fresh
         }
-        guard let converter else {
-            throw NSError(domain: "WavChunkWriter", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "No converter for \(buffer.format)"])
-        }
-        // Signaling .endOfStream below tells the converter this call's source is
-        // done so it fully flushes any internally buffered/latent samples (filter
-        // tail) rather than holding them back — without this, real resamplers
-        // silently drop their tail on every call. But .endOfStream also marks
-        // the AVAudioConverter instance itself as permanently finished; since
-        // `converter` is deliberately reused across append() calls (to keep
-        // resampler state/continuity where possible), it must be reset before
-        // returning — on every exit path, including thrown errors — so the next
-        // append() call can feed it fresh data instead of hitting the
-        // converter's terminal state.
-        defer { converter.reset() }
-        let ratio = 16_000 / buffer.format.sampleRate
+        inputFormat = format
+    }
+
+    /// Writes the frames the resampler is still holding and retires it: a converter told its
+    /// input has ended is finished for good, so a later `append` must start a new one.
+    private func drainConverter() throws {
+        let finished = converter
+        converter = nil
+        inputFormat = nil
+        if let finished { try write(convert(nil, with: finished)) }
+    }
+
+    /// Resamples `buffer` to 16 kHz mono. Nil means the input has ended: returns what the
+    /// converter was holding, after which that converter can't be used again.
+    private func convert(_ buffer: AVAudioPCMBuffer?, with converter: AVAudioConverter) throws -> AVAudioPCMBuffer {
         // Sized as a hint only — `samples` grows to fit whatever the
         // converter actually produces, so an undersized estimate here can
         // never cause audio loss (unlike a fixed-capacity output buffer
         // would).
         var samples: [Int16] = []
-        samples.reserveCapacity(Int(Double(buffer.frameLength) * ratio) + 64)
+        if let buffer {
+            samples.reserveCapacity(Int(Double(buffer.frameLength) * 16_000 / buffer.format.sampleRate) + 64)
+        }
         // AVAudioConverter's block-based convert(to:error:withInputFrom:) does not
         // drain arbitrarily large input/output in a single call — in practice it
         // only pulls/produces an internal chunk's worth (observed: 4096 frames)
         // per invocation. Handing the converter the *entire* source buffer once
-        // (fed=true) silently drops whatever it didn't consume on that first
+        // silently drops whatever it didn't consume on that first
         // pull, since the input block contract requires fresh data each call —
         // it won't re-offer a partially-consumed buffer. So we hand-roll our own
         // frame offset into `buffer` and slice off a fresh piece each time the
-        // input block is invoked, and loop the outer convert() call until both
-        // the input is exhausted and a call yields zero output frames.
+        // input block is invoked, and loop the outer convert() call for as long as
+        // it fills its output buffer.
         var offset: AVAudioFrameCount = 0
-        while true {
+        var status = AVAudioConverterOutputStatus.haveData
+        while status == .haveData {
             let chunk = AVAudioPCMBuffer(pcmFormat: CaptureAudio.format, frameCapacity: 4096)!
             var error: NSError?
-            let status = converter.convert(to: chunk, error: &error) { _, inputStatus in
-                guard let piece = self.makeChunk(from: buffer, offset: offset, maxFrames: 4096) else {
+            status = converter.convert(to: chunk, error: &error) { _, inputStatus in
+                guard let buffer else {
                     inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                guard let piece = self.makeChunk(from: buffer, offset: offset, maxFrames: 4096) else {
+                    // Not `.endOfStream`: more audio is coming, so the converter keeps the
+                    // frames it needs to carry on across the join.
+                    inputStatus.pointee = .noDataNow
                     return nil
                 }
                 offset += piece.frameLength
                 inputStatus.pointee = .haveData
                 return piece
             }
-            if let error { throw error }
+            if let error {
+                // Its state is unknown now; the next buffer starts a fresh one.
+                self.converter = nil
+                inputFormat = nil
+                throw error
+            }
             if chunk.frameLength > 0, let src = chunk.int16ChannelData?[0] {
                 samples.append(contentsOf: UnsafeBufferPointer(start: src, count: Int(chunk.frameLength)))
             }
-            if status == .endOfStream { break }
-            if chunk.frameLength == 0 && offset >= buffer.frameLength { break }
         }
         guard let out = AVAudioPCMBuffer(pcmFormat: CaptureAudio.format, frameCapacity: AVAudioFrameCount(samples.count)) else {
             throw WavChunkWriterError.converterOverflow

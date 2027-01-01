@@ -58,10 +58,10 @@ struct Judge: Sendable {
         let served = env.model ?? ""
         func fail(_ m: String) -> Failure { Failure(message: m, model: served, usage: env.usage) }
         guard servedMatches(served, model) else { throw fail("model_mismatch: judge served \(served), asked \(model)") }
-        guard env.stop_reason != "max_tokens", env.stop_reason != "refusal" else {
+        guard !["max_tokens", "refusal", "schema_enforcement_failed"].contains(env.stop_reason) else {
             throw fail("judge stop_reason \(env.stop_reason ?? "")")
         }
-        guard let text = env.content.first(where: { $0.type == "text" })?.text,
+        guard let text = env.content.last(where: { $0.type == "text" })?.text,
               let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: [String: Any]]
         else { throw fail("judge returned unparseable JSON") }
 

@@ -209,9 +209,34 @@ final class DebriefEvalTests: XCTestCase {
         XCTAssertEqual([third.scored, third.judgeErrors, third.failed], [0, 0, 0])
     }
 
+    /// The client discards a `schema_enforcement_failed` response and resends, but both billed.
+    func testSchemaResendCountsBothResponses() async throws {
+        let fx = try fixture("syn-behavioral-strong")
+        let cfg = config(text: try oracle(fx))
+        let coach = MockURLProtocol.handler!
+        nonisolated(unsafe) var calls = 0
+        MockURLProtocol.handler = { req in
+            calls += 1
+            let (code, data) = coach(req)
+            guard calls == 1 else { return (code, data) }
+            var obj = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+            obj["stop_reason"] = "schema_enforcement_failed"
+            return (code, try! JSONSerialization.data(withJSONObject: obj))
+        }
+        let outcome = await Runner.runJob(fx, model: "claude-sonnet-5-5", rep: 0, cfg: cfg, prompts: prompts)
+        guard case .scored(let row, _, _, _) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(row.grade["contract"], 1)
+        XCTAssertEqual(row.usage, .init(inputTokens: 20, outputTokens: 10))
+        XCTAssertEqual(row.meta.retries, 1)
+    }
+
     func testUnknownModelIsUnpricedNotFree() {
         XCTAssertEqual(EvalFiles.price("claude-haiku-4-5-20251001")?.in, 1)
         XCTAssertEqual(EvalFiles.price("claude-opus-5")?.out, 25)
+        for (id, rate) in ["claude-fable-5-2": (8.0, 40.0), "claude-opus-5-6": (4, 20), "claude-sonnet-5-6": (2, 10)] {
+            XCTAssertEqual(EvalFiles.price(id)?.in, rate.0, id)
+            XCTAssertEqual(EvalFiles.price(id)?.out, rate.1, id)
+        }
         XCTAssertNil(EvalFiles.price("claude-opus-5-7"), "no neighbouring-family fallback")
         XCTAssertNil(EvalFiles.cost("claude-mystery-1", .init(inputTokens: 10, outputTokens: 5)))
         XCTAssertEqual(EvalFiles.cost("claude-mystery-1", nil), 0, "no usage, nothing billed")

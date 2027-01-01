@@ -2,7 +2,7 @@ import XCTest
 import AVFoundation
 @testable import DebriefApp
 import CaptureKit
-import Transcriber
+@testable import Transcriber   // SpeechModelUnavailable's initializer
 import Store
 import CoachingEngine
 
@@ -49,6 +49,27 @@ final class FakeRecorder: StreamRecorder, @unchecked Sendable {
             buf.frameLength = 16_000
             try writer.append(buf)
         }
+    }
+}
+
+/// Writes buffers of exactly the lengths it is given, so a test can choose by how much each
+/// chunk overshoots. `tail` is written at `stop()`, as the last partial chunk.
+final class SteppedRecorder: StreamRecorder, @unchecked Sendable {
+    var onLevel: (@Sendable (Float) -> Void)?
+    private let writer: WavChunkWriter?
+    private let buffers: [Double]
+    private let tail: Double
+    init(writer: WavChunkWriter?, buffers: [Double], tail: Double) {
+        self.writer = writer; self.buffers = buffers; self.tail = tail
+    }
+    func start() async throws { try buffers.forEach(write) }
+    func stop() async throws { try write(tail); try writer?.finish() }
+
+    private func write(_ seconds: Double) throws {
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(seconds * 16_000))!
+        buf.frameLength = buf.frameCapacity
+        try writer?.append(buf)
     }
 }
 
@@ -128,6 +149,43 @@ struct DirEchoTranscriber: Transcribing {
 struct ThrowingTranscriber: Transcribing {
     struct Boom: Error {}
     func transcribe(wavURL: URL) async throws -> [TimedText] { throw Boom() }
+}
+
+/// Fails or goes silent on the chunks a test names, and otherwise reads the file the way
+/// WhisperKit does: the length comes from the header, and a chunk of 0 frames is a *success*
+/// with nothing in it. Echoes the directory for the reason `DirEchoTranscriber` does.
+final class ScriptedTranscriber: Transcribing, @unchecked Sendable {
+    struct DecodeFailed: Error {}
+    static let noModel = SpeechModelUnavailable(errorDescription: "the speech model isn’t downloaded")
+
+    private let lock = NSLock()
+    private var _errors: [String: Error] = [:]
+    private var _modelMissing = false
+    private var _calls: [String] = []
+    private let silent: Set<String>
+
+    /// Both keyed by chunk filename.
+    init(failing: Set<String> = [], silent: Set<String> = [], modelMissing: Bool = false) {
+        self.silent = silent
+        _modelMissing = modelMissing
+        for name in failing { _errors[name] = DecodeFailed() }
+    }
+    var calls: [String] { lock.withLock { _calls } }
+    /// Whatever was wrong is fixed: the network is back, the decoder behaves.
+    func heal() { lock.withLock { _errors = [:]; _modelMissing = false } }
+
+    func transcribe(wavURL: URL) async throws -> [TimedText] {
+        let name = wavURL.lastPathComponent
+        try lock.withLock {
+            _calls.append(name)
+            if _modelMissing { throw Self.noModel }
+            if let error = _errors[name] { throw error }
+        }
+        let frames = try AVAudioFile(forReading: wavURL).length
+        guard frames > 0, !silent.contains(name) else { return [] }
+        let dir = wavURL.deletingLastPathComponent().lastPathComponent
+        return [TimedText(start: 0, text: "\(dir)/\(name):\(frames)")]
+    }
 }
 
 /// Records how many times each chunk filename is transcribed, to prove the
@@ -308,6 +366,55 @@ final class RecordingCoordinatorTests: XCTestCase {
         let detail = try XCTUnwrap(db.sessionDetail(id: id))
         let youStarts = detail.segments.filter { $0.speaker == .you }.map(\.tStart).sorted()
         XCTAssertEqual(youStarts, [1.0, 2.0])
+    }
+
+    /// Real chunks are not `chunkDuration` long: each rolls on the first buffer that reaches
+    /// it, so the two streams overshoot by different amounts and, offset by index, drift apart
+    /// until an answer lands before its question. Both ways into a finalize — a live stop with
+    /// most chunks already cached, and a recovery with nothing but the files — must place every
+    /// chunk where its audio really was.
+    func testChunkOffsetsFollowRealChunkLengthsOnBothPaths() async throws {
+        let root = try makeRoot()
+        let db = try AppDatabase.inMemory()
+        func coordinator() throws -> RecordingCoordinator {
+            let prompts = PromptStore(directory: FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString))
+            try prompts.ensureDefaults()
+            return RecordingCoordinator(
+                db: db, coaching: CoachingService(db: db, prompts: prompts, llm: OKStubLLM()),
+                transcriber: FakeTranscriber(textForChunk: "final"),
+                // Against 2.5s chunks: 1.5s buffers roll at 3.0s, 2.6s buffers at 2.6s.
+                makeMicRecorder: { SteppedRecorder(writer: $0, buffers: Array(repeating: 1.5, count: 6), tail: 0.7) },
+                makeSystemRecorder: { SteppedRecorder(writer: $0, buffers: Array(repeating: 2.6, count: 3), tail: 0.5) },
+                recordingsRoot: root, chunkDuration: 2.5, deleteAudioOnSuccess: false)
+        }
+        func starts(_ id: Int64, _ speaker: Speaker) throws -> [Double] {
+            try XCTUnwrap(db.sessionDetail(id: id)).segments.filter { $0.speaker == speaker }.map(\.tStart)
+        }
+        func assertStarts(_ id: Int64, _ path: String) throws {
+            for (speaker, want) in [(Speaker.you, [1.0, 4.0, 7.0, 10.0]), (.them, [1.0, 3.6, 6.2, 8.8])] {
+                let got = try starts(id, speaker)
+                XCTAssertEqual(got.count, want.count, "\(path): \(got)")
+                for (g, w) in zip(got, want) { XCTAssertEqual(g, w, accuracy: 0.001, "\(path): \(got)") }
+            }
+        }
+
+        let live = try coordinator()
+        await live.startRecording()
+        await live.transcribeNewChunks()   // caches the full chunks; the tails are left to finalize
+        let liveResult = await live.stopAndAwait(metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        try assertStarts(try XCTUnwrap(liveResult), "live stop")
+
+        // The same files as a crash would leave them: no session, no cache.
+        let kept = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first)
+        let orphan = root.appendingPathComponent(UUID().uuidString, isDirectory: false)
+        try FileManager.default.copyItem(at: kept, to: orphan)
+        try RecordingStore.writeManifest(.init(startedAt: Date(), finalized: false), in: orphan)
+        let recovery = try coordinator()
+        let job = try XCTUnwrap(recovery.finalizeFromDisk(
+            dir: orphan, startedAt: Date(), metadata: .init(company: "Acme", roundType: .behavioral, notes: "")))
+        let recovered = await recovery.awaitFinalize(job)
+        try assertStarts(try XCTUnwrap(recovered), "recovery")
     }
 
     /// Live sessions must record the exact wall-clock duration, not
@@ -692,6 +799,97 @@ final class RecordingCoordinatorTests: XCTestCase {
         let dirs = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         XCTAssertEqual(dirs.count, 1, "a second concurrent start must not open a second session")
         XCTAssertEqual(coordinator.activeDirs.count, 1)
+        _ = await coordinator.stopAndAwait(metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+    }
+
+    // MARK: - Chunks that could not be transcribed
+
+    private func text(_ id: Int64, in db: AppDatabase) throws -> String {
+        try XCTUnwrap(db.sessionDetail(id: id)).segments.map(\.text).joined(separator: " ")
+    }
+
+    /// The audio of a chunk that failed is the only copy of what was said in it, so it outlives
+    /// a finalize that otherwise succeeded, even for a user who doesn't keep audio. Each stream
+    /// on its own: counting one and forgetting the other loses half the interview.
+    func testAudioIsKeptWhenAnyChunkFailsOnEitherStream() async throws {
+        for failing in ["mic-0001.wav", "sys-0000.wav"] {
+            let root = try makeRoot()
+            let db = try AppDatabase.inMemory()
+            let coordinator = try makeCoordinator(root: root, db: db, deleteAudio: true,
+                                                  transcriber: ScriptedTranscriber(failing: [failing]))
+            await coordinator.startRecording()
+            let key = try XCTUnwrap(coordinator.activeDirs.first)
+            let result = await coordinator.stopAndAwait(
+                metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+
+            let id = try XCTUnwrap(result, "the chunks that did work are still a session")
+            let saved = try text(id, in: db)
+            for name in ["mic-0000.wav", "mic-0001.wav", "sys-0000.wav", "sys-0001.wav"] {
+                XCTAssertEqual(saved.contains("\(key)/\(name)"), name != failing, name)
+            }
+            let dir = root.appendingPathComponent(key, isDirectory: false)
+            XCTAssertEqual(RecordingStore.chunkURLs(in: dir, prefix: "mic").count, 2, "audio lost")
+            XCTAssertEqual(RecordingStore.chunkURLs(in: dir, prefix: "sys").count, 2, "audio lost")
+            let manifest = try XCTUnwrap(RecordingStore.readManifest(in: dir))
+            XCTAssertFalse(manifest.finalized)
+            XCTAssertEqual(manifest.sessionId, id)
+
+            let job = try XCTUnwrap(coordinator.visibleFinalizeJobs.first, "the gap was never mentioned")
+            XCTAssertEqual(job.sessionId, id)
+            XCTAssertTrue(try XCTUnwrap(job.failure).hasPrefix("1 of 4 "), job.failure ?? "")
+            XCTAssertTrue(coordinator.activeDirs.isEmpty)
+        }
+    }
+
+    /// Most interviews have a chunk nobody speaks in. That is not a failure, or "don't keep
+    /// audio" would never delete anything.
+    func testASilentChunkDoesNotKeepTheAudio() async throws {
+        let root = try makeRoot()
+        let coordinator = try makeCoordinator(root: root, db: try AppDatabase.inMemory(), deleteAudio: true,
+                                              transcriber: ScriptedTranscriber(silent: ["mic-0001.wav", "sys-0000.wav"]))
+        await coordinator.startRecording()
+        let id = await coordinator.stopAndAwait(metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        XCTAssertNotNil(id)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+        XCTAssertTrue(coordinator.visibleFinalizeJobs.isEmpty)
+    }
+
+    /// A chunk that failed in the live loop and worked at finalize is not missing anything.
+    func testAChunkThatOnlyFailedLiveDoesNotKeepTheAudio() async throws {
+        let root = try makeRoot()
+        let transcriber = ScriptedTranscriber(failing: ["mic-0000.wav"])
+        let coordinator = try makeCoordinator(root: root, db: try AppDatabase.inMemory(), deleteAudio: true,
+                                              transcriber: transcriber)
+        await coordinator.startRecording()
+        await coordinator.transcribeNewChunks()
+        XCTAssertEqual(transcriber.calls.count, 4, "an ordinary failure must not stop the rest of the pass")
+        transcriber.heal()
+        let id = await coordinator.stopAndAwait(metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        XCTAssertNotNil(id)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
+    // MARK: - Speech model unavailable
+
+    /// With no model every chunk fails alike, after trying the download again. One attempt per
+    /// poll, and the recording itself carries on.
+    func testLiveLoopTriesAnUnavailableModelOncePerPass() async throws {
+        let transcriber = ScriptedTranscriber(modelMissing: true)
+        let coordinator = try makeCoordinator(root: try makeRoot(), db: try AppDatabase.inMemory(),
+                                              transcriber: transcriber)
+        await coordinator.startRecording()
+        await coordinator.transcribeNewChunks()
+        XCTAssertEqual(transcriber.calls.count, 1)
+        await coordinator.transcribeNewChunks()
+        XCTAssertEqual(transcriber.calls.count, 2, "the next poll must try again")
+        guard case .recording = coordinator.recordingPhase else {
+            return XCTFail("recording stopped: \(coordinator.recordingPhase)")
+        }
+        XCTAssertEqual(coordinator.transcribeProgress, TranscribeProgress(done: 0, total: 4))
+
+        transcriber.heal()
+        await coordinator.transcribeNewChunks()
+        XCTAssertEqual(coordinator.transcribeProgress, TranscribeProgress(done: 4, total: 4))
         _ = await coordinator.stopAndAwait(metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
     }
 }

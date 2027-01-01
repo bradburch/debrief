@@ -380,13 +380,21 @@ extension AppDatabase {
         }
     }
 
-    public func recentWeaknessTags(limitSessions: Int) throws -> [(tag: String, count: Int)] {
+    /// Tags from the last `limitSessions` scored sessions, for the next debrief's prompt (the
+    /// only caller). `skipped` sessions are left out: one whose round type became
+    /// transcript-only after it was coached still has its old tags.
+    ///
+    /// `before` keeps only sessions earlier than that one. A re-run needs it: without it the
+    /// session counts its own old tags, and those of interviews that came after it, as history.
+    public func recentWeaknessTags(limitSessions: Int, before sessionId: Int64? = nil) throws -> [(tag: String, count: Int)] {
         try dbWriter.read { db in
+            let earlier = sessionId == nil ? "" : "AND (date, id) < (SELECT date, id FROM session WHERE id = ?)"
             let rows = try Row.fetchAll(db, sql: """
                 SELECT tag, COUNT(*) AS n FROM weaknessTag
-                WHERE sessionId IN (SELECT id FROM session ORDER BY date DESC LIMIT ?)
+                WHERE sessionId IN (SELECT id FROM session WHERE coachingStatus != 'skipped' \(earlier)
+                                    ORDER BY date DESC, id DESC LIMIT ?)
                 GROUP BY tag ORDER BY n DESC, tag
-                """, arguments: [limitSessions])
+                """, arguments: sessionId.map { [$0, limitSessions] } ?? [limitSessions])
             return rows.map { ($0["tag"], $0["n"]) }
         }
     }

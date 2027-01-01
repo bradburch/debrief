@@ -14,11 +14,11 @@ Two options avoid a metered API key, and they trade off differently:
   machine. Costs you coaching quality; see the expectations below.
 - **Your Claude subscription** (Settings → Coaching model → "Claude
   subscription") — runs debriefs through the Claude Code CLI, so you get real
-  Claude quality with no API key. It carries roughly 15–20k extra tokens of the
-  CLI's own prompt per debrief, subscription rate limits can throttle "Re-run
-  debriefs on current rubric", and because Claude Code is a coding tool this
-  isn't a supported integration — a CLI update can break it. Requires the CLI
-  installed and signed in.
+  Claude quality with no API key. Debrief runs the CLI with its tools, MCP
+  servers and settings files turned off. Subscription rate limits can throttle
+  "Re-run debriefs on current rubric", and because Claude Code is a coding tool
+  this isn't a supported integration — a CLI update can break it. Requires an
+  up-to-date CLI, installed and signed in.
 
 Both use the same prompt-based response contract described below, since neither
 can enforce a JSON schema the way the Claude API path does.
