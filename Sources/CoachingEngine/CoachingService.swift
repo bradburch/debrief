@@ -107,7 +107,16 @@ public struct CoachingService: Sendable {
     /// transcript that talks the model into a "tag" would otherwise carry into every later
     /// debrief. Only the vocabulary's snake_case shape is stored; anything else is dropped.
     static func validTags(_ tags: [String]) -> [String] {
-        tags.filter { $0.wholeMatch(of: #/[a-z0-9_]{1,40}/#) != nil }
+        var seen = Set<String>()
+        return tags.compactMap(normalizedTag).filter { seen.insert($0).inserted }
+    }
+
+    /// Snake_cases first, so a custom rubric's `poor-structure` or a local model's
+    /// `Rambling_Intro` is kept rather than dropped. nil when it still isn't tag-shaped.
+    static func normalizedTag(_ raw: String) -> String? {
+        let tag = String(raw.trimmingCharacters(in: .whitespaces).lowercased()
+            .map { $0 == "-" || $0 == " " ? "_" : $0 })
+        return tag.wholeMatch(of: #/[a-z0-9_]{1,40}/#) == nil ? nil : tag
     }
 
     /// Retries every session that has a transcript but no completed coaching.
@@ -225,9 +234,12 @@ public struct CoachingService: Sendable {
     ///
     /// Transcript-only rounds are dropped here, where every chat caller passes, and not in the
     /// queries behind `sessionIds`: the overview and `exportAll` still need those rows.
+    /// `skipped` is checked as well as the prompt file, which reads as "scored" once deleted.
     public func askAboutCompany(sessionIds: [Int64], messages: [ChatMessage]) async throws -> String {
         let all = sessionIds.compactMap { try? db.sessionDetail(id: $0) }
-        let details = all.filter { !prompts.isTranscriptOnly($0.session.roundType) }
+        let details = all.filter {
+            $0.session.coachingStatus != .skipped && !prompts.isTranscriptOnly($0.session.roundType)
+        }
         if details.isEmpty, !all.isEmpty { throw ClaudeError.onlyTranscriptOnlyRounds }
         let reply = try await llm.chat(system: Self.companyChatSystemPrompt(details), messages: messages)
         // An empty assistant turn in the history makes the next Anthropic request a 400.

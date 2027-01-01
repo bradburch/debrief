@@ -200,6 +200,24 @@ final class StoreTests: XCTestCase {
         XCTAssertFalse(recent.contains { $0.tag == "old_only_tag" })
     }
 
+    /// A round switched to transcript-only after it was coached keeps its tags, and must
+    /// neither feed the next prompt nor use up a slot in the window.
+    func testRecentWeaknessTagsLeavesOutSkippedSessions() throws {
+        let co = try db.fetchOrCreateCompany(named: "Acme")
+        var ids: [Int64] = []
+        for (i, tag) in ["scored_tag", "practice_tag"].enumerated() {
+            let s = try db.insertSession(.init(id: nil, companyId: co.id!, roundType: .behavioral,
+                                               date: Date(timeIntervalSince1970: Double(i) * 86_400),
+                                               durationSeconds: 60, contextNotes: "", coachingStatus: .pending))
+            try db.saveFeedback(.init(id: nil, sessionId: s.id!, proseDebrief: "", scoresJSON: "{}",
+                                      highlightsJSON: "[]", actionItemsJSON: "[]", overallScore: 3), tags: [tag])
+            ids.append(s.id!)
+        }
+        XCTAssertEqual(try db.recentWeaknessTags(limitSessions: 1).map(\.tag), ["practice_tag"])
+        try db.markCoachingSkipped(sessionId: ids[1])
+        XCTAssertEqual(try db.recentWeaknessTags(limitSessions: 1).map(\.tag), ["scored_tag"])
+    }
+
     func testPipelineGroupsByCompany() throws {
         let a = try db.fetchOrCreateCompany(named: "Acme")
         let b = try db.fetchOrCreateCompany(named: "Beta")

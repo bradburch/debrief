@@ -83,4 +83,36 @@ public enum RecordingStore {
     public static func deleteSession(at dir: URL) throws {
         try FileManager.default.removeItem(at: dir)
     }
+
+    // MARK: - Deletion that survives a quit
+
+    private static let deletionMarker = "delete-pending"
+
+    /// Records, inside the directory, that the user deleted its session. Written before the
+    /// removal is attempted, so one that fails or is cut short by a quit is finished at the
+    /// next launch. An explicit marker because a missing session row proves nothing: a new or
+    /// relocated database is missing every row.
+    public static func markForDeletion(_ dir: URL) throws {
+        try Data().write(to: dir.appendingPathComponent(deletionMarker))
+    }
+
+    /// Finished directories the user deleted whose removal never completed. An unfinalized or
+    /// unreadable manifest never matches, marked or not.
+    public static func directoriesPendingDeletion(root: URL = recordingsRoot()) -> [URL] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        return names.map { root.appendingPathComponent($0, isDirectory: false) }.filter { dir in
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent(deletionMarker).path)
+                && readManifest(in: dir)?.finalized == true
+        }
+    }
+
+    /// Removes a marked directory, audio first. The manifest and marker go last, so a removal
+    /// that stops partway is still found by `directoriesPendingDeletion`.
+    public static func deleteMarkedSession(at dir: URL) throws {
+        for name in try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        where name != deletionMarker && name != "manifest.json" {
+            try FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+        try deleteSession(at: dir)
+    }
 }

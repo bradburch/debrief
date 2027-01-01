@@ -755,14 +755,65 @@ final class AppEnvironmentTests: XCTestCase {
         await env.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
         try await waitUntil("coaching never started") { gate.started }
         let id = try XCTUnwrap(RecordingStore.readManifest(in: dir)?.sessionId)
+        func exports() throws -> Int { try FileManager.default.contentsOfDirectory(atPath: exportDir.path).count }
+        try env.coaching.exportSession(id: id, to: exportDir)
+        XCTAssertEqual(try exports(), 1)
 
         env.deleteSessions([id])
         XCTAssertNil(try db.sessionDetail(id: id))
+        XCTAssertEqual(try exports(), 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path), "deleted a claimed directory")
+        XCTAssertEqual(RecordingStore.directoriesPendingDeletion(root: root), [dir],
+                       "quitting now would orphan the audio")
 
         gate.open()
         try await waitUntil("audio was never removed") { !FileManager.default.fileExists(atPath: dir.path) }
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: exportDir.path).isEmpty)
+        XCTAssertEqual(try exports(), 0, "the finalize still running exported the deleted session again")
+    }
+
+    /// The next launch finishes a deletion a quit cut short, and touches nothing else. The
+    /// database here is empty, as a new or relocated one is, so every stamped directory is
+    /// missing its row: only the marker may decide.
+    func testLaunchRemovesOnlyAudioMarkedForDeletion() async throws {
+        let root = try makeRoot()
+        func seed(finalized: Bool, marked: Bool) throws -> URL {
+            let dir = try seedOrphanDir(root: root)
+            try RecordingStore.writeManifest(.init(startedAt: Date(), finalized: finalized, sessionId: 1), in: dir)
+            if marked { try RecordingStore.markForDeletion(dir) }
+            return dir
+        }
+        let marked = try seed(finalized: true, marked: true)
+        let unmarked = try seed(finalized: true, marked: false)
+        let unfinalized = try seed(finalized: false, marked: true)
+
+        _ = try makeEnv(db: try AppDatabase.inMemory(), root: root)
+
+        let fm = FileManager.default
+        XCTAssertFalse(fm.fileExists(atPath: marked.path), "deleted session's audio survived a launch")
+        for dir in [unmarked, unfinalized] {
+            XCTAssertEqual(RecordingStore.chunkURLs(in: dir, prefix: "mic").count, 1, "audio lost")
+        }
+    }
+
+    /// `live()` itself can't run here (real folders, notification centre); this is the part of
+    /// it that opens the stores, on folders an earlier version left readable by everyone.
+    func testLaunchMakesExistingFoldersPrivate() throws {
+        let fm = FileManager.default
+        let support = try makeRoot()
+        let loc = DataLocations.Resolved(audio: support.appendingPathComponent("recordings"),
+                                         db: support.appendingPathComponent("db"),
+                                         prompts: support.appendingPathComponent("prompts"))
+        let dirs = [support, loc.audio, loc.db, loc.prompts]
+        for dir in dirs {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+
+        _ = try AppEnvironment.openStores(at: loc, supportRoot: support)
+
+        for dir in dirs {
+            XCTAssertEqual(try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o700, dir.lastPathComponent)
+        }
     }
 
     /// A directory that never reached `finalized: true` is recovery's, even if it is stamped

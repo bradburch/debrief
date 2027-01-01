@@ -227,11 +227,19 @@ public struct PromptStore: Sendable {
         // debrief — coach from the base rubric alone.
         let overlay = (try? String(contentsOf: directory.appendingPathComponent("\(roundType.rawValue).md"),
                                    encoding: .utf8)) ?? ""
+        // Filtered here as well as on save: rows stored before that filter existed are still in
+        // the table, and a debrief's system prompt is where they would do harm. Spellings that
+        // normalise to the same tag are counted together.
+        var counts: [String: Int] = [:]
+        for h in historyTags {
+            if let tag = CoachingService.normalizedTag(h.tag) { counts[tag, default: 0] += h.count }
+        }
         let history: String
-        if historyTags.isEmpty {
+        if counts.isEmpty {
             history = "## Prior session history\n\nNo prior session history."
         } else {
-            let lines = historyTags.map { "- \($0.tag) (x\($0.count))" }.joined(separator: "\n")
+            let lines = counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }
+                .map { "- \($0.key) (x\($0.value))" }.joined(separator: "\n")
             history = "## Prior session history\n\nRecurring weakness tags from this candidate's recent interviews:\n\(lines)"
         }
         var sections = overlay.isEmpty ? [base, history] : [base, overlay, history]

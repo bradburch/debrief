@@ -15,6 +15,15 @@ import os
 /// cost. Checked against a localhost stub on CLI 2.1.358: 12 tool definitions become 0, a
 /// user hook and an MCP server no longer start, no session file is written.
 ///
+/// **`--tools ""` does not stop the CLI reading files.** It expands `@/path`, `@~/path` and
+/// `@directory` mentions in the prompt itself, before any tool is involved, and the prompt
+/// carries calendar notes other people wrote: `@~/.aws/credentials` in an invite attached that
+/// file to the request. Two switches close it, and each was enough alone on 2.1.358: the
+/// `Read` deny in `--settings` (which applies despite `--setting-sources ""`) and
+/// `CLAUDE_CODE_DISABLE_ATTACHMENTS` in `environment(inheriting:)`. Keep both, so a CLI update
+/// that changes one doesn't reopen it. Unit tests only pin that they are passed. To check that
+/// they work, point `ANTHROPIC_BASE_URL` at a local stub and look for the file in the request.
+///
 /// A CLI too old to know one of these flags exits non-zero with "unknown option". That is
 /// reported as `ClaudeError.cliFailed`; never retry without the flags.
 ///
@@ -96,8 +105,35 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
             "--tools", "",              // no built-in tools
             "--strict-mcp-config",      // no MCP servers (none are passed)
             "--setting-sources", "",    // no user/project settings, so no hooks or permissions
+            "--settings", #"{"permissions":{"deny":["Read"]}}"#, // no files via @-mentions
             "--no-session-persistence", // no transcript copy under ~/.claude/projects
         ]
+    }
+
+    /// Our own environment plus the attachment switch. Inherited rather than built from
+    /// scratch: the CLI needs HOME to find the subscription login.
+    static func environment(inheriting base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        base.merging(["CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"]) { _, ours in ours }
+    }
+
+    private static let scratchPrefix = "debrief-claude-"
+
+    /// Launch sweep for scratch directories whose `defer` never ran because the app quit
+    /// mid-call. The name carries the owner's pid, so a call another running copy has in
+    /// flight keeps its prompt file.
+    public static func removeStaleScratch(in directory: URL = FileManager.default.temporaryDirectory) {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(scratchPrefix) {
+            if let pid = name.dropFirst(scratchPrefix.count).split(separator: "-").first.flatMap({ pid_t($0) }),
+               pid > 0, kill(pid, 0) == 0 || errno != ESRCH { continue }
+            try? fm.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
+    private struct Envelope: Decodable {
+        let result: String?
+        let is_error: Bool?
+        let subtype: String?
     }
 
     /// Runs `claude -p` and unwraps the JSON envelope's `result` text.
@@ -105,7 +141,8 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
         // Private scratch space for one call: the prompt file, and an empty working directory
         // so the CLI doesn't inherit ours (`/` when launched from Finder).
         let fm = FileManager.default
-        let scratch = fm.temporaryDirectory.appendingPathComponent("debrief-claude-\(UUID().uuidString)")
+        let scratch = fm.temporaryDirectory.appendingPathComponent(
+            "\(Self.scratchPrefix)\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)")
         let workDir = scratch.appendingPathComponent("cwd")
         let promptFile = scratch.appendingPathComponent("system-prompt.txt")
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true,
@@ -119,11 +156,6 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
         let output = try await run(arguments: Self.arguments(model: model, systemPromptFile: promptFile),
                                    stdin: stdin, currentDirectory: workDir)
 
-        struct Envelope: Decodable {
-            let result: String?
-            let is_error: Bool?
-            let subtype: String?
-        }
         guard let envelope = try? JSONDecoder().decode(Envelope.self, from: output) else {
             throw ClaudeError.httpStatus(0, body: String(data: output, encoding: .utf8) ?? "")
         }
@@ -144,6 +176,7 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        process.environment = Self.environment()
         if let currentDirectory { process.currentDirectoryURL = currentDirectory }
 
         let outPipe = Pipe(), errPipe = Pipe(), inPipe = Pipe()
@@ -189,11 +222,14 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
                     errPipe.fileHandleForReading.readabilityHandler = nil
                     let errRest = (try? errPipe.fileHandleForReading.readToEnd()) ?? nil
                     if let errRest, !errRest.isEmpty { errors.append(errRest) }
-                    let detail = errors.string.isEmpty ? collector.string : errors.string
+                    // Signed out, the CLI says so only in the stdout envelope's `result`. Raw
+                    // stdout is never shown: it is JSON, and the reason sits far into it.
+                    let reported = (try? JSONDecoder().decode(Envelope.self, from: collector.data))?.result ?? ""
+                    let detail = (reported.isEmpty ? errors.string : reported)
+                        .trimmingCharacters(in: .whitespacesAndNewlines).prefix(500)
                     Self.logger.error("ClaudeCodeCLIClient: exit \(proc.terminationStatus, privacy: .public): \(detail, privacy: .private)")
                     finish(.failure(ClaudeError.cliFailed(
-                        "exit \(proc.terminationStatus): "
-                        + detail.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))))
+                        "exit \(proc.terminationStatus)" + (detail.isEmpty ? "" : ": \(detail)"))))
                     return
                 }
                 finish(.success(collector.data))

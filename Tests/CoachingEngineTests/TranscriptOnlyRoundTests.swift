@@ -209,6 +209,24 @@ final class TranscriptOnlyRoundTests: XCTestCase {
         XCTAssertNil(llm.system)
     }
 
+    /// With its prompt file deleted the round type reads as scored; the status still knows.
+    func testCompanyChatOmitsSkippedRoundsWhosePromptIsGone() async throws {
+        let custom = RoundType(rawValue: "practice")
+        try prompts.write("transcript-only: true\n\n# Overlay: practice", for: custom)
+        let id = try seedSession(roundType: custom)
+        let llm = CapturingChatLLM()
+        let service = CoachingService(db: db, prompts: prompts, llm: llm)
+        try await service.coach(sessionId: id)
+        try prompts.delete(custom)
+        XCTAssertFalse(prompts.isTranscriptOnly(custom))
+
+        do {
+            _ = try await service.askAboutCompany(sessionIds: [id], messages: [.init(role: .user, content: "?")])
+            XCTFail("expected a refusal")
+        } catch { XCTAssertEqual(error as? ClaudeError, .onlyTranscriptOnlyRounds) }
+        XCTAssertNil(llm.system)
+    }
+
     // MARK: - Editing round types
 
     func testNameNormalizationAndCollisionSafety() {

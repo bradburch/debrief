@@ -430,6 +430,8 @@ final class AppEnvironment: ObservableObject {
         // plan for a call that was never recorded drops off every surface after 24h while
         // staying in the table — including the surface with its delete button.
         _ = try? db.purgeStalePlannedCalls()
+        finishPendingDeletions()
+        ClaudeCodeCLIClient.removeStaleScratch()
         Self.upgradeStoredModels()
         refreshRecoverables()
         refreshPlannedCalls()
@@ -503,9 +505,13 @@ final class AppEnvironment: ObservableObject {
 
     /// Removes the session's finalized recording directory. One still claimed by a finalize
     /// job (its debrief is being written) is left alone until the queue drains, then removed.
+    /// Marked first either way, so a quit or a failed removal is finished at the next launch.
     private func deleteAudio(of session: InterviewSession, id: Int64, afterFinalizes: Bool = false) {
         let dirs = RecordingStore.finalizedDirectories(sessionId: id, startedAt: session.date, root: recordingsRoot)
         for dir in dirs {
+            do { try RecordingStore.markForDeletion(dir) } catch {
+                logger.error("could not mark audio of session \(id, privacy: .public) for deletion: \(error, privacy: .public)")
+            }
             if coordinator.activeDirs.contains(dir.lastPathComponent) {
                 guard !afterFinalizes else { continue }
                 Task {
@@ -514,8 +520,18 @@ final class AppEnvironment: ObservableObject {
                 }
                 continue
             }
-            do { try RecordingStore.deleteSession(at: dir) } catch {
+            do { try RecordingStore.deleteMarkedSession(at: dir) } catch {
                 logger.error("could not delete audio of session \(id, privacy: .public): \(error, privacy: .public)")
+            }
+        }
+    }
+
+    /// Launch sweep: removes audio the user deleted that an earlier launch didn't finish
+    /// removing. Acts only on the marker `deleteAudio` left, never on a missing session row.
+    private func finishPendingDeletions() {
+        for dir in RecordingStore.directoriesPendingDeletion(root: recordingsRoot) {
+            do { try RecordingStore.deleteMarkedSession(at: dir) } catch {
+                logger.error("could not finish deleting \(dir.lastPathComponent, privacy: .public): \(error, privacy: .public)")
             }
         }
     }
@@ -605,16 +621,24 @@ final class AppEnvironment: ObservableObject {
         coordinator.coaching = coaching
     }
 
+    /// Opens the database and prompts and makes Debrief's folders private. Split from `live()`,
+    /// which tests can't run, so they can check that a launch does all of it.
+    nonisolated static func openStores(at loc: DataLocations.Resolved,
+                                       supportRoot: URL) throws -> (db: AppDatabase, prompts: PromptStore) {
+        let db = try AppDatabase.onDisk(at: loc.db.appendingPathComponent("debrief.sqlite"))
+        let prompts = PromptStore(directory: loc.prompts)
+        try prompts.ensureDefaults()
+        // Every one of these is Debrief's own folder (a relocated one is a subfolder it
+        // names inside the chosen parent). The export folder is the user's: never listed.
+        DataLocations.restrictPermissions([supportRoot, loc.audio, loc.db, loc.prompts])
+        return (db, prompts)
+    }
+
     static func live() -> AppEnvironment {
         do {
             // MUST run before any store opens — it may move the DB directory.
             let loc = DataLocations.resolveAndReconcile()
-            let db = try AppDatabase.onDisk(at: loc.db.appendingPathComponent("debrief.sqlite"))
-            let prompts = PromptStore(directory: loc.prompts)
-            try prompts.ensureDefaults()
-            // Every one of these is Debrief's own folder (a relocated one is a subfolder it
-            // names inside the chosen parent). The export folder is the user's: never listed.
-            DataLocations.restrictPermissions([RecordingStore.appSupportRoot(), loc.audio, loc.db, loc.prompts])
+            let (db, prompts) = try openStores(at: loc, supportRoot: RecordingStore.appSupportRoot())
             // Start with an empty-key client; the real LLM is resolved off-main below.
             // Coaching only runs long after launch (post-finalize), by which point the
             // real client has been swapped in.

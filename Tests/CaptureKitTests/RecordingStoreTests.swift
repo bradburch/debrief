@@ -43,6 +43,41 @@ final class RecordingStoreTests: XCTestCase {
         XCTAssertEqual(RecordingStore.finalizedDirectories(sessionId: 7, startedAt: start, root: root), [match])
     }
 
+    /// The launch sweep's whole input: marked and finished. Nothing else qualifies.
+    func testOnlyMarkedFinishedDirectoriesArePendingDeletion() throws {
+        func seed(finalized: Bool?, marked: Bool) throws -> URL {
+            let dir = try RecordingStore.createSessionDirectory(root: root)
+            if let finalized {
+                try RecordingStore.writeManifest(.init(startedAt: Date(), finalized: finalized, sessionId: 7), in: dir)
+            }
+            if marked { try RecordingStore.markForDeletion(dir) }
+            return dir
+        }
+        let pending = try seed(finalized: true, marked: true)
+        _ = try seed(finalized: true, marked: false)
+        _ = try seed(finalized: false, marked: true)   // crash recovery's
+        _ = try seed(finalized: nil, marked: true)     // no manifest
+        XCTAssertEqual(RecordingStore.directoriesPendingDeletion(root: root), [pending])
+
+        try RecordingStore.deleteMarkedSession(at: pending)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
+    }
+
+    /// A removal that fails partway must leave the directory findable for the next launch.
+    func testFailedRemovalStaysPendingDeletion() throws {
+        let fm = FileManager.default
+        let dir = try RecordingStore.createSessionDirectory(root: root)
+        try RecordingStore.writeManifest(.init(startedAt: Date(), finalized: true, sessionId: 7), in: dir)
+        let chunk = dir.appendingPathComponent("mic-0000.wav")
+        try Data([1]).write(to: chunk)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: chunk.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: chunk.path) }
+        try RecordingStore.markForDeletion(dir)
+
+        XCTAssertThrowsError(try RecordingStore.deleteMarkedSession(at: dir))
+        XCTAssertEqual(RecordingStore.directoriesPendingDeletion(root: root), [dir])
+    }
+
     func testSessionDirectoryIsPrivate() throws {
         let dir = try RecordingStore.createSessionDirectory(root: root)
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int, 0o700)
