@@ -70,6 +70,19 @@ public struct FinalizeJob: Identifiable, Equatable, Sendable {
 
 private let logger = Logger(subsystem: "com.debrief.app", category: "coordinator")
 
+/// One stream's displayed level, as its own observable object so that only a meter redraws
+/// when it moves. It changes ~10 times a second for as long as a recording runs; published
+/// from the coordinator, each of those changes re-rendered every view in the app, and that
+/// was most of what a recording cost in battery. Observe it from a meter view and nowhere else.
+@MainActor
+public final class StreamLevel: ObservableObject {
+    @Published public private(set) var value: Float = 0
+
+    fileprivate func show(_ level: Float) {
+        if level != value { value = level }
+    }
+}
+
 @MainActor
 public final class RecordingCoordinator: ObservableObject {
     /// Everything belonging to the one recording in flight. Collapsed into a single
@@ -88,8 +101,15 @@ public final class RecordingCoordinator: ObservableObject {
         let sysRecorder: StreamRecorder
         var liveTask: Task<Void, Never>?
         var chunkTranscripts: [String: [TimedText]] = [:]  // chunk filename -> accurate segments
-        var micLevel: Float = 0
-        var systemLevel: Float = 0
+        let clock = StreamClock()
+        var streamWarning: String?
+        var transcribeProgress: TranscribeProgress?
+    }
+
+    /// When each of a live session's streams was last heard from. A reference type on purpose:
+    /// it is stamped on every audio buffer (~100/s), and as plain fields of `LiveSession` each
+    /// stamp would mutate the `@Published live` and so re-render the whole app.
+    private final class StreamClock {
         var lastMicAudio = Date()
         var lastSysAudio = Date()
         /// When the tap last called back *at all*, regardless of level — the basis for
@@ -98,8 +118,6 @@ public final class RecordingCoordinator: ObservableObject {
         /// reader with different semantics is how a later tweak for one master silently
         /// breaks the other, twice-shipped in this codebase.
         var lastSysLevelAt = Date()
-        var streamWarning: String?
-        var transcribeProgress: TranscribeProgress?
     }
 
     @Published public private(set) var recordingPhase: RecordingPhase = .idle
@@ -137,9 +155,7 @@ public final class RecordingCoordinator: ObservableObject {
     /// misconfigured. One attempt per open — close and reopen the popover to re-check after
     /// changing a permission, which is what the failure message tells you to do.
     private var monitorStartFailed = false
-    @Published private var monitorMicLevel: Float = 0
-    @Published private var monitorSystemLevel: Float = 0
-    /// When the system meter last heard from its tap, for `expireStaleLevels`. Only
+    /// When the monitor's system meter last heard from its tap, for `expireStaleLevels`. Only
     /// the system stream needs one: the mic is an AVAudioEngine tap that streams
     /// continuously, so a mic reading is never stale for want of callbacks — expiring it
     /// would be a chance to flicker "You" to zero on a slow input device, for no gain.
@@ -157,8 +173,14 @@ public final class RecordingCoordinator: ObservableObject {
     /// this whole surface exists to expose.
     @Published public private(set) var monitorFailure: String?
 
-    public var micLevel: Float { live?.micLevel ?? monitorMicLevel }
-    public var systemLevel: Float { live?.systemLevel ?? monitorSystemLevel }
+    /// What the two meters show, fed by the live recording or, while idle, by the monitor —
+    /// never both, since a recording releases the monitor before it opens its own streams.
+    public let micMeter = StreamLevel()
+    public let systemMeter = StreamLevel()
+    /// Plain reads of the meters. They publish nothing through this object, so a view that
+    /// used them would never update: give it the `StreamLevel` instead.
+    public var micLevel: Float { micMeter.value }
+    public var systemLevel: Float { systemMeter.value }
     public var streamWarning: String? { live?.streamWarning }
     /// Live-loop progress for the recording in flight. Finalize progress lives on the job.
     public var transcribeProgress: TranscribeProgress? { live?.transcribeProgress }
@@ -389,8 +411,7 @@ public final class RecordingCoordinator: ObservableObject {
         // a free slot and a stale generation rather than a half-torn-down pair.
         self.monitor = nil
         monitorGeneration &+= 1
-        monitorMicLevel = 0
-        monitorSystemLevel = 0
+        clearMeters()
         monitorSystemAt = nil
         try? await monitor.mic.stop()
         try? await monitor.sys.stop()
@@ -417,58 +438,61 @@ public final class RecordingCoordinator: ObservableObject {
     /// stale for want of callbacks: a quiet room is a low bar, not a latched one, and
     /// expiring it would only be a chance to flicker "You" to zero on a slow input device.
     public func expireStaleLevels(now: Date = Date(), after seconds: TimeInterval = 0.75) {
-        if let session = live, session.systemLevel != 0,
-           now.timeIntervalSince(session.lastSysLevelAt) > seconds {
-            live?.systemLevel = 0
-        }
-        if monitor != nil, monitorSystemLevel != 0, let at = monitorSystemAt,
-           now.timeIntervalSince(at) > seconds {
-            monitorSystemLevel = 0
-        }
+        guard let heardAt = live?.clock.lastSysLevelAt ?? monitorSystemAt,
+              now.timeIntervalSince(heardAt) > seconds else { return }
+        systemMeter.show(0)
+    }
+
+    private func clearMeters() {
+        micMeter.show(0)
+        systemMeter.show(0)
     }
 
     private func recordMonitorLevel(_ level: Float, stream: LevelStream, generation: Int) {
         // Pinned to the generation for the same reason a recording's callbacks are pinned to
         // its session key: a buffer already in flight when the monitor was torn down must
         // not leave a stale reading frozen on the meter.
-        guard monitorGeneration == generation, monitor != nil, shouldPublishLevel(stream) else { return }
-        switch stream {
-        case .mic: monitorMicLevel = level
-        case .system: monitorSystemLevel = level; monitorSystemAt = Date()
-        }
+        guard monitorGeneration == generation, monitor != nil else { return }
+        let now = Date()
+        if stream == .system { monitorSystemAt = now }
+        display(level, on: stream, now: now)
     }
 
     private enum LevelStream { case mic, system }
 
-    /// Level callbacks arrive once per audio buffer (~100/s per stream), and each one mutates
-    /// @Published state that AppEnvironment forwards app-wide — so unthrottled, every view
-    /// re-rendered ~100×/s during a recording (measured: ~60% CPU, main thread saturated,
-    /// accessibility reads timing out). A meter needs ~10 frames/s; the health timestamps
-    /// these also stamp are checked on a 10s timer, so 0.1s of slack is invisible to them.
-    /// Deliberately not @Published.
+    /// Level callbacks arrive once per audio buffer (~100/s on the system stream) and a meter
+    /// needs ~10 frames/s, so the rest are dropped here. Deliberately not @Published.
     private var lastLevelPublish: [LevelStream: Date] = [:]
 
-    private func shouldPublishLevel(_ stream: LevelStream, now: Date = Date()) -> Bool {
-        if let last = lastLevelPublish[stream], now.timeIntervalSince(last) < 0.1 { return false }
+    private func display(_ level: Float, on stream: LevelStream, now: Date) {
+        if let last = lastLevelPublish[stream], now.timeIntervalSince(last) < 0.1 { return }
         lastLevelPublish[stream] = now
-        return true
-    }
-
-    private func recordLevel(_ level: Float, stream: LevelStream, for key: String) {
-        guard live?.key == key, shouldPublishLevel(stream) else { return }
         switch stream {
-        case .mic:
-            live?.micLevel = level
-            if level > 0.001 { live?.lastMicAudio = Date() }
-        case .system:
-            live?.systemLevel = level
-            live?.lastSysLevelAt = Date()
-            if level > 0.001 { live?.lastSysAudio = Date() }
+        case .mic: micMeter.show(level)
+        case .system: systemMeter.show(level)
         }
     }
 
+    private func recordLevel(_ level: Float, stream: LevelStream, for key: String) {
+        guard let session = live, session.key == key else { return }
+        // Stamped for every buffer, before the display throttle: these answer "is audio
+        // arriving?", and a reading the meter skipped is still audio that arrived. Behind the
+        // throttle, a stream could be reported silent for 60s because of which buffers won.
+        let now = Date()
+        switch stream {
+        case .mic:
+            if level > 0.001 { session.clock.lastMicAudio = now }
+        case .system:
+            session.clock.lastSysLevelAt = now
+            if level > 0.001 { session.clock.lastSysAudio = now }
+        }
+        display(level, on: stream, now: now)
+    }
+
     private func startLiveTranscription(owner key: String) -> Task<Void, Never> {
-        Task { [weak self] in
+        // `.utility` keeps the decode's CPU work off the performance cores during a call. The
+        // one thing that waits for it, `stopAndFinalize`, raises its priority by awaiting it.
+        Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self else { return }
@@ -500,18 +524,21 @@ public final class RecordingCoordinator: ObservableObject {
         }
         guard live?.key == owner else { return }
         let done = chunks.filter { live?.chunkTranscripts[$0.lastPathComponent] != nil }.count
-        live?.transcribeProgress = TranscribeProgress(done: done, total: chunks.count)
+        // Written only when it moved: this runs every 5s, and any write to `live` publishes.
+        let progress = TranscribeProgress(done: done, total: chunks.count)
+        if live?.transcribeProgress != progress { live?.transcribeProgress = progress }
     }
 
     public func checkStreamHealth(now: Date) {
         guard case .recording = recordingPhase, let session = live else {
-            live?.streamWarning = nil
+            if live?.streamWarning != nil { live?.streamWarning = nil }
             return
         }
         var warnings: [String] = []
-        if now.timeIntervalSince(session.lastMicAudio) > 60 { warnings.append("No audio on mic stream for 60s") }
-        if now.timeIntervalSince(session.lastSysAudio) > 60 { warnings.append("No audio on system stream for 60s") }
-        live?.streamWarning = warnings.isEmpty ? nil : warnings.joined(separator: " · ")
+        if now.timeIntervalSince(session.clock.lastMicAudio) > 60 { warnings.append("No audio on mic stream for 60s") }
+        if now.timeIntervalSince(session.clock.lastSysAudio) > 60 { warnings.append("No audio on system stream for 60s") }
+        let warning = warnings.isEmpty ? nil : warnings.joined(separator: " · ")
+        if session.streamWarning != warning { live?.streamWarning = warning }
     }
 
     /// Stops the recorders and queues the session's finalize, returning the job's id (nil if
@@ -560,6 +587,7 @@ public final class RecordingCoordinator: ObservableObject {
         let cache = live?.chunkTranscripts ?? session.chunkTranscripts
         recordingPhase = .idle
         live = nil
+        clearMeters()
         await session.liveTask?.value
 
         // After stop(), on-disk chunks and the writers' completedChunks are

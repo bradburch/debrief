@@ -79,7 +79,7 @@ struct RecordingControls: View {
 
     private var roundPicker: some View {
         Picker("Round", selection: $env.recordRoundType) {
-            ForEach(env.prompts.availableRoundTypes(), id: \.self) { Text($0.displayName).tag($0) }
+            ForEach(env.roundTypes, id: \.self) { Text($0.displayName).tag($0) }
         }
     }
 

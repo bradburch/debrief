@@ -234,7 +234,8 @@ struct LevelMeter: View {
             }
         }
         .frame(width: width, height: 5)
-        .animation(.easeOut(duration: 0.15), value: fraction)
+        // Not animated. Levels arrive every 0.1s, so an easing curve is always mid-flight and
+        // redraws at the display's full refresh rate for the whole recording.
         .accessibilityElement()
         .accessibilityValue("\(Int(fraction * 100)) percent")
     }

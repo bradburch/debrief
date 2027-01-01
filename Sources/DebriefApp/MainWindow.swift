@@ -97,8 +97,8 @@ struct RecordingToolbarItems: ToolbarContent {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.red)
                     .help("Recording — stop it from the bar below")
-                    ToolbarMeter(label: "You", level: env.coordinator.micLevel)
-                    ToolbarMeter(label: "Them", level: env.coordinator.systemLevel)
+                    ToolbarMeter(label: "You", stream: env.coordinator.micMeter)
+                    ToolbarMeter(label: "Them", stream: env.coordinator.systemMeter)
                 }
                 .padding(.horizontal, Spacing.s)
             } else {
@@ -120,11 +120,11 @@ struct RecordingToolbarItems: ToolbarContent {
 
 private struct ToolbarMeter: View {
     let label: String
-    let level: Float
+    @ObservedObject var stream: StreamLevel
     var body: some View {
         HStack(spacing: Spacing.xs) {
             Text(label).font(.caption).foregroundStyle(.secondary)
-            LevelMeter(level: level, width: 56)  // same scaling as LevelRow — both use LevelMeter
+            LevelMeter(level: stream.value, width: 56)  // same scaling as LevelRow — both use LevelMeter
                 .accessibilityLabel("\(label) level")
         }
         .help("\(label) input level")

@@ -15,6 +15,9 @@ struct MenuBarView: View {
     /// in #25; every popover "fix" after it was invisible). Pin an explicit height instead.
     @State private var contentHeight: CGFloat = 0
     @State private var popoverWindow: NSWindow?
+    /// Whether the popover is on screen. A closed one is ordered out, not torn down, and its
+    /// views go on updating — so the meters and the timer are only built while this is true.
+    @State private var isShown = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -79,6 +82,11 @@ struct MenuBarView: View {
         }
         .frame(width: 300)
         .background(WindowReader { popoverWindow = $0 })
+        // So the meters and timer are live as soon as the popover opens; the loop below reads
+        // the same flag once a second, which is what catches anything this misses.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            if let popoverWindow, note.object as? NSWindow === popoverWindow { updateShown() }
+        }
         // One task owns the meters for exactly as long as the popover is on screen, and
         // "on screen" is read off the NSWindow, never off the view lifecycle. A
         // MenuBarExtra window is ordered out when it closes, not torn down: the view never
@@ -93,11 +101,12 @@ struct MenuBarView: View {
         // the devices shut — the bug this loop exists to fix, reintroduced by its own fix.
         .task {
             while !Task.isCancelled {
+                updateShown()
                 // Idempotent, and a no-op while a recording owns the devices. Re-calling it
                 // is what brings the meters back after a recording is stopped from inside
                 // this same popover: `startRecording` released the monitor, and nothing else
                 // would ever hand it back while the popover stayed open.
-                if popoverWindow?.isVisible == true {
+                if isPopoverVisible {
                     await env.coordinator.startMonitoring()
                 } else {
                     await env.coordinator.stopMonitoring()
@@ -115,6 +124,14 @@ struct MenuBarView: View {
         // of the process.
     }
 
+    private var isPopoverVisible: Bool { popoverWindow?.isVisible == true }
+
+    private func updateShown() {
+        guard isShown != isPopoverVisible else { return }
+        isShown = isPopoverVisible
+        if isShown { env.refreshRoundTypes() }
+    }
+
     /// "Is Debrief hearing anything?" — the one question the popover exists to answer, and
     /// the one failure mode the app cannot detect on your behalf: capture that runs, writes
     /// correctly-sized files, and records silence. Shown in every phase, driven by the live
@@ -125,8 +142,13 @@ struct MenuBarView: View {
     @ViewBuilder
     private var signalSection: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            LevelRow(label: "You", level: env.coordinator.micLevel)
-            LevelRow(label: "Them", level: env.coordinator.systemLevel)
+            if isShown {
+                LiveLevelRow(label: "You", stream: env.coordinator.micMeter)
+                LiveLevelRow(label: "Them", stream: env.coordinator.systemMeter)
+            } else {
+                LevelRow(label: "You", level: 0)
+                LevelRow(label: "Them", level: 0)
+            }
         }
         // Named per stream by the coordinator, and only once a start has actually been
         // attempted — so a dead "Them" beside a working "You" says which half is broken,
@@ -147,7 +169,9 @@ struct MenuBarView: View {
                 statusIcon("record.circle.fill", color: .red)
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Recording").font(.headline)
-                    Text(started, style: .timer).font(.caption).monospacedDigit()
+                    // Blank, not absent, while hidden, so the header keeps its height.
+                    (isShown ? Text(started, style: .timer) : Text(verbatim: " "))
+                        .font(.caption).monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
             } else if env.callDetected {
@@ -221,7 +245,15 @@ struct MenuBarView: View {
     }
 }
 
-struct LevelRow: View {
+/// A `LevelRow` that follows a stream. The observation stops here, so a moving level redraws
+/// one row and nothing else.
+private struct LiveLevelRow: View {
+    let label: String
+    @ObservedObject var stream: StreamLevel
+    var body: some View { LevelRow(label: label, level: stream.value) }
+}
+
+private struct LevelRow: View {
     let label: String
     let level: Float
     var body: some View {

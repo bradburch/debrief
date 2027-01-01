@@ -42,7 +42,7 @@ struct RecoveryPrompt: View {
             CompanyField(text: $company)
                 .textFieldStyle(.roundedBorder)
             Picker("Round", selection: $roundType) {
-                ForEach(env.prompts.availableRoundTypes(), id: \.self) { Text($0.displayName).tag($0) }
+                ForEach(env.roundTypes, id: \.self) { Text($0.displayName).tag($0) }
             }
             // The same latch as the stop-form, and the same undo: here criteria and the plan
             // claim are set at apply and otherwise released only by recovering or discarding.
@@ -90,7 +90,10 @@ struct RecoveryPrompt: View {
         .card(padding: Spacing.m)
         // This surface never runs startRecording's refresh, and it is the one that shows up
         // after a crash — when the plan for the crashed call is exactly what's needed.
-        .onAppear { env.refreshPlannedCalls() }
+        .onAppear {
+            env.refreshPlannedCalls()
+            env.refreshRoundTypes()
+        }
     }
 
     /// An NSAlert, not a SwiftUI dialog: a `MenuBarExtra` window can't reliably present one.
@@ -106,6 +109,7 @@ struct RecoveryPrompt: View {
     }
 
     private func applyPlan(_ plan: PlannedCall) {
+        env.refreshRoundTypes()
         company = plan.companyName
         roundType = plan.roundType
         notes = AppEnvironment.contextNotes(role: plan.role, notes: plan.notes)
@@ -121,7 +125,8 @@ struct RecoveryPrompt: View {
         if let raw = item.roundType {
             let candidate = RoundType(rawValue: raw)
             // Gated for the same reason as AppEnvironment.apply: the Picker binds by tag.
-            if env.prompts.availableRoundTypes().contains(candidate) { roundType = candidate }
+            env.refreshRoundTypes()
+            if env.roundTypes.contains(candidate) { roundType = candidate }
         }
     }
 }

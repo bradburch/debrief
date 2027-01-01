@@ -105,7 +105,8 @@ struct InterviewTypesSection: View {
     }
 
     private func reload() {
-        types = env.prompts.availableRoundTypes()
+        env.refreshRoundTypes()   // every picker in the app reads this list
+        types = env.roundTypes
         transcriptOnly = Set(types.filter { env.prompts.isTranscriptOnly($0) }.map(\.rawValue))
     }
 

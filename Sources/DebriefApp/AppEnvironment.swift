@@ -50,6 +50,18 @@ final class AppEnvironment: ObservableObject {
     /// cannot reliably present a sheet of its own — it opens the main window instead.
     @Published var planningCall: PlannedCallDraft?
 
+    /// The selectable round types, for every picker that is drawn from `env`. Cached because
+    /// listing them reads the prompts directory, which those views were doing in `body` — on
+    /// every redraw. Refreshed at launch, when a recording starts, after an edit in Settings →
+    /// Interview types, as a surface that offers the list appears, and whenever the app comes
+    /// to the front — which is where you are after adding a file to the folder by hand.
+    @Published private(set) var roundTypes: [RoundType] = []
+
+    func refreshRoundTypes() {
+        let current = prompts.availableRoundTypes()
+        if current != roundTypes { roundTypes = current }
+    }
+
     func refreshPlannedCalls() {
         plannedCalls = (try? db.plannedCalls()) ?? []
         refreshCompanies()
@@ -147,7 +159,8 @@ final class AppEnvironment: ObservableObject {
         appliedPlannedCallId = nil
         if let raw = item.roundType {
             let candidate = RoundType(rawValue: raw)
-            if prompts.availableRoundTypes().contains(candidate) {
+            refreshRoundTypes()
+            if roundTypes.contains(candidate) {
                 recordRoundType = candidate
             }
         }
@@ -160,6 +173,7 @@ final class AppEnvironment: ObservableObject {
     /// from `availableRoundTypes()` in the sheet, so it is known to have an overlay — and
     /// keeping a stale one would silently grade the interview on the wrong rubric.
     func apply(_ plan: PlannedCall) {
+        refreshRoundTypes()   // the sheet may have offered a type newer than the cached list
         recordCompany = plan.companyName
         recordRoundType = plan.roundType
         recordNotes = Self.contextNotes(role: plan.role, notes: plan.notes)
@@ -381,6 +395,7 @@ final class AppEnvironment: ObservableObject {
     func startRecording() async {
         refreshUpcoming()
         refreshPlannedCalls()
+        refreshRoundTypes()
         alerts?.clear()
         await coordinator.startRecording()
     }
@@ -406,8 +421,10 @@ final class AppEnvironment: ObservableObject {
         self.alerts = alerts
         self.recordingsRoot = recordingsRoot
         // coordinator is a nested ObservableObject (a plain `let`, not @Published),
-        // so its own @Published changes (phase, micLevel, systemLevel, streamWarning)
-        // don't propagate to views observing AppEnvironment unless forwarded here.
+        // so its own @Published changes (phase, jobs, streamWarning) don't propagate to views
+        // observing AppEnvironment unless forwarded here. That makes every one of them a
+        // redraw of the whole app, so nothing that changes continuously may be @Published on
+        // the coordinator: the level meters are separate `StreamLevel` objects for that reason.
         coordinator.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         // A finished job may have consumed a recoverable directory (or failed and kept one),
         // and there is no longer a phase returning to .idle to hang that rescan off.
@@ -422,6 +439,8 @@ final class AppEnvironment: ObservableObject {
                 self?.refreshRecoverables()
                 self?.refreshCompanies()   // a finalize may have created a company
             }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.refreshRoundTypes() }.store(in: &cancellables)
         // Launch-time reclaim of debriefs whose process died mid-call. `running` is excluded
         // from every sweep, so without this they would never be retried. Safe here because
         // nothing in this process can be coaching yet.
@@ -435,6 +454,7 @@ final class AppEnvironment: ObservableObject {
         Self.upgradeStoredModels()
         refreshRecoverables()
         refreshPlannedCalls()
+        refreshRoundTypes()
         startTimers()
     }
 
@@ -692,11 +712,13 @@ final class AppEnvironment: ObservableObject {
             // Only pollDetection (which touches the coordinator) needs the main actor.
             Task { let snapshot = DetectionProbes.snapshot(); await self?.pollDetection(snapshot, at: Date()) }
         }
+        detect.tolerance = 0.3   // on all three: lets macOS batch the wakeup with others
         RunLoop.main.add(detect, forMode: .common)
         detectTimer = detect
         let health = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.coordinator.checkStreamHealth(now: Date()) }
         }
+        health.tolerance = 1
         RunLoop.main.add(health, forMode: .common)
         healthTimer = health
         // A process tap delivers nothing while the output device is idle, so a level meter
@@ -716,6 +738,7 @@ final class AppEnvironment: ObservableObject {
         let meter = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.coordinator.expireStaleLevels() }
         }
+        meter.tolerance = 0.1
         RunLoop.main.add(meter, forMode: .common)
         meterTimer = meter
     }

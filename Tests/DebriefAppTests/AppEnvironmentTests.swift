@@ -10,8 +10,9 @@ import Transcriber
 // Regression test for the nested-ObservableObject gap: AppEnvironment wraps a
 // `coordinator: RecordingCoordinator` (a plain `let`, not @Published), so
 // SwiftUI views observing AppEnvironment never see coordinator's own
-// @Published changes (phase, micLevel, systemLevel, streamWarning) unless
-// AppEnvironment forwards coordinator.objectWillChange into its own.
+// @Published changes (phase, jobs, streamWarning) unless AppEnvironment forwards
+// coordinator.objectWillChange into its own. The level meters are deliberately
+// not part of that: see LevelRedrawTests.
 final class FakeAlerts: CallAlerting {
     var detectedCount = 0
     var clearCount = 0

@@ -26,7 +26,10 @@ struct TrendsView: View {
                 charts
             }
         }
-        .onAppear(perform: reload)
+        .onAppear {
+            env.refreshRoundTypes()
+            reload()
+        }
         .onChange(of: roundFilter) { _, _ in reload() }
         // The filter is a view-wide control, not a chart's own axis, so it belongs in the
         // window toolbar rather than floating above the first chart card.
@@ -34,7 +37,7 @@ struct TrendsView: View {
             ToolbarItem {
                 Picker("Round type", selection: $roundFilter) {
                     Text("All rounds").tag(RoundType?.none)
-                    ForEach(env.prompts.availableRoundTypes(), id: \.self) {
+                    ForEach(env.roundTypes, id: \.self) {
                         Text($0.displayName).tag(RoundType?.some($0))
                     }
                 }
