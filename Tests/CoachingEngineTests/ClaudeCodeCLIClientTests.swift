@@ -55,6 +55,75 @@ final class ClaudeCodeCLIClientTests: XCTestCase {
         }
     }
 
+    // MARK: - Lockdown
+
+    /// Exact list on purpose: dropping any one of these hands a transcript to an agent with
+    /// tools, hooks or MCP servers, or leaves a copy of it on disk, and nothing else fails.
+    func testArgumentsDisableEverythingButTheModel() {
+        XCTAssertEqual(
+            ClaudeCodeCLIClient.arguments(model: "m", systemPromptFile: URL(fileURLWithPath: "/p/s.txt")),
+            ["-p", "--output-format", "json", "--model", "m",
+             "--system-prompt-file", "/p/s.txt",
+             "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+             "--no-session-persistence"])
+    }
+
+    private func makeScript(_ body: String) throws -> URL {
+        let url = try makeExecutable(named: "claude")
+        try "#!/bin/sh\n\(body)\n".write(to: url, atomically: false, encoding: .utf8)
+        return url
+    }
+
+    /// A stand-in CLI records how it was invoked: the prompt arrives in a 0600 file and not in
+    /// argv, the working directory is private and empty, and both are gone afterwards.
+    func testPromptTravelsInAPrivateFileThatIsRemoved() async throws {
+        let log = dir.appendingPathComponent("log")
+        let script = try makeScript("""
+            while [ $# -gt 0 ]; do
+              printf 'arg=%s\\n' "$1" >> '\(log.path)'
+              if [ "$1" = --system-prompt-file ]; then f="$2"; fi
+              shift
+            done
+            {
+              echo "prompt=$(cat "$f")"
+              echo "fileMode=$(stat -f %Lp "$f")"
+              echo "cwdMode=$(stat -f %Lp .)"
+              echo "cwdEntries=$(ls -A | wc -l | tr -d ' ')"
+              echo "file=$f"
+            } >> '\(log.path)'
+            cat > /dev/null
+            echo '{"result":"ok","is_error":false}'
+            """)
+        let result = try await ClaudeCodeCLIClient(executable: script, timeout: 30)
+            .resultText(system: "SECRET RUBRIC", stdin: "transcript")
+
+        XCTAssertEqual(result, "ok")
+        let lines = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+        XCTAssertFalse(lines.contains { $0.hasPrefix("arg=") && $0.contains("SECRET") }, "prompt leaked into argv")
+        XCTAssertTrue(lines.contains("prompt=SECRET RUBRIC"))
+        XCTAssertTrue(lines.contains("fileMode=600"))
+        XCTAssertTrue(lines.contains("cwdMode=700"))
+        XCTAssertTrue(lines.contains("cwdEntries=0"))
+        let file = try XCTUnwrap(lines.first { $0.hasPrefix("file=") }).dropFirst(5)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: URL(fileURLWithPath: String(file)).deletingLastPathComponent().path), "scratch directory left behind")
+    }
+
+    /// An older CLI rejects the lockdown flags on stderr. That must reach the user, and must
+    /// never turn into a second, unrestricted attempt.
+    func testUnknownFlagIsAClearErrorWithNoRetry() async throws {
+        let log = dir.appendingPathComponent("calls")
+        let script = try makeScript("echo call >> '\(log.path)'; echo \"error: unknown option '--tools'\" >&2; exit 1")
+        do {
+            _ = try await ClaudeCodeCLIClient(executable: script, timeout: 30).resultText(system: "s", stdin: "t")
+            XCTFail("expected the rejected flag to throw")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("claude update"), error.localizedDescription)
+            XCTAssertTrue(error.localizedDescription.contains("--tools"), error.localizedDescription)
+        }
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8), "call\n")
+    }
+
     // MARK: - Process plumbing
     //
     // Driven with /bin/cat rather than the real CLI: it echoes stdin to stdout, so one

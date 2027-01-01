@@ -13,6 +13,19 @@ struct NeverCalledLLM: CoachingLLM {
     }
 }
 
+/// Records the system prompt a chat would have sent.
+private final class CapturingChatLLM: CoachingLLM, @unchecked Sendable {
+    var system: String?
+    func generateCoaching(systemPrompt: String, userMessage: String,
+                          dimensions: [String]) async throws -> CoachingResult {
+        throw ClaudeError.emptyResponse
+    }
+    func chat(system: String, messages: [ChatMessage]) async throws -> String {
+        self.system = system
+        return "reply"
+    }
+}
+
 final class TranscriptOnlyRoundTests: XCTestCase {
     var db: AppDatabase!
     var prompts: PromptStore!
@@ -168,6 +181,32 @@ final class TranscriptOnlyRoundTests: XCTestCase {
         // Coaching it directly is what marks it skipped, and that path is covered above.
         let status = try XCTUnwrap(db.sessionDetail(id: id)).session.coachingStatus
         XCTAssertNotEqual(status, .failed, "a transcript-only round was recorded as failed")
+    }
+
+    // MARK: - Company chat
+
+    func testCompanyChatOmitsTranscriptOnlyRounds() async throws {
+        let mock = try seedSession(roundType: .mockInterview)
+        let real = try seedSession(roundType: .behavioral)
+        let llm = CapturingChatLLM()
+        _ = try await CoachingService(db: db, prompts: prompts, llm: llm)
+            .askAboutCompany(sessionIds: [mock, real], messages: [.init(role: .user, content: "?")])
+
+        let system = try XCTUnwrap(llm.system)
+        XCTAssertTrue(system.contains(RoundType.behavioral.displayName))
+        XCTAssertFalse(system.contains(RoundType.mockInterview.displayName), "a transcript-only round was sent")
+        XCTAssertEqual(system.components(separatedBy: "## Transcript").count - 1, 1)
+    }
+
+    func testCompanyChatWithOnlyTranscriptOnlyRoundsMakesNoCall() async throws {
+        let mock = try seedSession(roundType: .mockInterview)
+        let llm = CapturingChatLLM()
+        do {
+            _ = try await CoachingService(db: db, prompts: prompts, llm: llm)
+                .askAboutCompany(sessionIds: [mock], messages: [.init(role: .user, content: "?")])
+            XCTFail("expected a refusal")
+        } catch { XCTAssertEqual(error as? ClaudeError, .onlyTranscriptOnlyRounds) }
+        XCTAssertNil(llm.system)
     }
 
     // MARK: - Editing round types

@@ -519,6 +519,7 @@ private struct CompanyChatPanel: View {
                     }
                     .padding(Spacing.l)
                 }
+                .confirmsLinks()
                 .onChange(of: messages.count) { proxy.scrollTo("bottom") }
             }
             Divider()
@@ -563,7 +564,7 @@ private struct CompanyChatPanel: View {
                 // Drop the unanswered question so the history stays user/assistant alternating.
                 messages.removeLast()
                 draft = q
-                self.error = String(describing: error)
+                self.error = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
             }
             waiting = false
         }

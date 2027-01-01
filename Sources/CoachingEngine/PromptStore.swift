@@ -52,7 +52,8 @@ public struct PromptStore: Sendable {
     /// Any user edits are preserved next to the file as `<name>.md.pre-dimensions.bak` rather
     /// than silently discarded — we can't merge them, but we must not lose them.
     public func ensureDefaults() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         for (file, content) in Self.defaults {
             let url = directory.appendingPathComponent(file)
             guard FileManager.default.fileExists(atPath: url.path) else {
@@ -142,7 +143,8 @@ public struct PromptStore: Sendable {
     }
 
     public func write(_ markdown: String, for type: RoundType) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         try markdown.write(to: directory.appendingPathComponent("\(type.rawValue).md"),
                            atomically: true, encoding: .utf8)
     }

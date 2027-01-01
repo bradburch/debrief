@@ -182,7 +182,7 @@ public final class RecordingCoordinator: ObservableObject {
     private let recordingsRoot: URL
     private let chunkDuration: TimeInterval
     private let deleteAudioOnSuccess: Bool
-    private let exportDirectory: @Sendable () -> URL?
+    let exportDirectory: @Sendable () -> URL?
 
     /// **The lock.** The exclusive resource is a session directory, not the app: exactly one
     /// flow at a time may transcribe, persist, or delete a given dir. Keyed by directory
@@ -248,7 +248,8 @@ public final class RecordingCoordinator: ObservableObject {
         var mic: StreamRecorder?
         var sys: StreamRecorder?
         do {
-            try FileManager.default.createDirectory(at: recordingsRoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: recordingsRoot, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             let dir = try RecordingStore.createSessionDirectory(root: recordingsRoot)
             let key = dir.lastPathComponent
             try RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: false), in: dir)

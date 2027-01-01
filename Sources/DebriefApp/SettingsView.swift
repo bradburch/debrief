@@ -130,6 +130,10 @@ struct SettingsView: View {
                 } else {
                     TextField("Base URL", text: $compatBaseURL, prompt: Text("http://localhost:11434/v1"))
                         .onChange(of: compatBaseURL) { env.rebuildCoaching() }
+                    if AppEnvironment.sendsUnencrypted(baseURL: compatBaseURL) {
+                        InlineMessage(text: "This address uses http, so transcripts and your API key cross the network unencrypted. Use https if the server supports it.",
+                                      kind: .warning)
+                    }
                     TextField("Model", text: $compatModel, prompt: Text("e.g. deepseek-r1:14b"))
                         .onChange(of: compatModel) { env.rebuildCoaching() }
                     LabeledContent("API key") {
@@ -330,6 +334,7 @@ struct SettingsView: View {
             } footer: {
                 // The privacy claim stays visible: it is the reason this section is safe to use.
                 footer("Read locally through macOS Calendar — no network call, no OAuth, no tokens. "
+                       + "Notes you pre-fill are sent with the transcript when a debrief is written. "
                        + "upcoming.json is used when no calendar is selected or it has nothing upcoming.")
             }
 
@@ -443,8 +448,8 @@ struct SettingsView: View {
         switch provider {
         case "claude_cli":
             return "Bills your Claude subscription instead of an API key; needs the CLI installed and signed in. "
-                + "Each debrief carries ~15–20k extra tokens, rate limits can throttle re-runs, there's no JSON "
-                + "schema, and a CLI update could break it — this isn't a supported integration."
+                + "Rate limits can throttle re-runs, there's no JSON schema, and a CLI update could break it — "
+                + "this isn't a supported integration."
         case "gemini":
             return "Uses Gemini's OpenAI-compatible endpoint, so there's no enforced JSON schema — "
                 + "coaching quality depends on the model you pick."

@@ -46,6 +46,43 @@ final class CoachingExportTests: XCTestCase {
         XCTAssertEqual(files.count, 1)
     }
 
+    /// Exports are found by date, id and header, so a copy from before a rename goes too —
+    /// and nothing else in a folder the user chose does.
+    func testDeleteExportsRemovesOnlyThisSessionsFiles() throws {
+        let db = try AppDatabase.inMemory()
+        let id = try seedSession(db, company: "Acme")
+        let other = try seedSession(db, company: "Globex")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let service = makeService(db)
+        try service.exportSession(id: id, to: dir)
+        try service.exportSession(id: other, to: dir)
+        _ = try db.renameSession(id: id, companyNamed: "Initech")
+        try service.exportSession(id: id, to: dir)
+        let mine = "2023-11-14-my-own-notes-\(id).md"
+        try "my notes".write(to: dir.appendingPathComponent(mine), atomically: true, encoding: .utf8)
+
+        try CoachingService.deleteExports(of: XCTUnwrap(db.sessionDetail(id: id)), in: dir)
+
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)),
+                       [mine, SessionMarkdown.filename(for: try XCTUnwrap(db.sessionDetail(id: other)))])
+    }
+
+    /// A folder Debrief creates is private; one the user already had keeps its mode.
+    func testExportFolderModeIsSetOnlyWhenCreated() throws {
+        let db = try AppDatabase.inMemory()
+        let id = try seedSession(db, company: "Acme")
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let existing = root.appendingPathComponent("existing"), created = root.appendingPathComponent("created")
+        try fm.createDirectory(at: existing, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        for dir in [existing, created] { try makeService(db).exportSession(id: id, to: dir) }
+        func mode(_ url: URL) throws -> Int? { try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int }
+        XCTAssertEqual(try mode(existing), 0o755)
+        XCTAssertEqual(try mode(created), 0o700)
+    }
+
     func testExportAllWritesOnePerSession() throws {
         let db = try AppDatabase.inMemory()
         _ = try seedSession(db, company: "Acme")

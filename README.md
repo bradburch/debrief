@@ -150,8 +150,8 @@ to *Debrief* instead of your terminal.
 - **Choose your coaching model.** Settings → Coaching model lets you pick
   Claude Opus 5.6 (best quality, default), Fable 5.2 (most capable), Sonnet 5.6 (balanced), or Haiku 5.5 (fastest,
   cheapest) — or switch provider entirely: your **Claude subscription** via the
-  Claude Code CLI (no API key; costs more tokens per debrief and can hit
-  subscription rate limits), or a **local/OpenAI-compatible server** for fully
+  Claude Code CLI (no API key, but can hit subscription rate limits),
+  **Google Gemini**, or a **local/OpenAI-compatible server** for fully
   offline coaching; see [docs/local-llm.md](docs/local-llm.md).
 - **Practice rounds don't get scored.** Tag a session **Mock Interview** and
   Debrief records and transcribes it but never sends it to an LLM — a friend
@@ -184,13 +184,22 @@ for a single session.
   ongoing one: the first time you transcribe, WhisperKit fetches its speech
   model from Hugging Face over the network. Once that model is cached, every
   transcription — and your actual interview audio — stays fully offline.
-- **Only transcript text** is sent off-device, and only for the coaching step
-  — to the Claude API by default, or to whatever local/OpenAI-compatible
-  server you've pointed Settings at (which can itself be fully offline; see
+- **Text is sent to the coaching provider you choose.** A debrief sends the
+  transcript, company, round type, duration, your notes (including any calendar
+  notes you pre-filled), your grading criteria, and recent weakness tags.
+  Asking about a company sends the same kind of text for its rounds, plus their
+  debriefs and your questions. Transcript-only rounds are never sent.
+- **The provider** is the Claude API by default. In Settings you can switch to
+  your Claude subscription (through the Claude Code CLI), Google Gemini, or a
+  local/OpenAI-compatible server, which can be fully offline (see
   [docs/local-llm.md](docs/local-llm.md)).
 - **Calendar pre-fill reads macOS Calendar locally.** If you turn it on, it's
   an EventKit read of the calendar database already on your Mac — no network
   call, no OAuth token, even for a Google account added in System Settings.
+  Fields you pre-fill from it are then sent with the transcript, as above.
+- **Deleting a session** also deletes its saved audio and its file in the
+  current export folder. Audio kept by older versions isn't linked to a session
+  and stays in the recordings folder.
 - Recording is always an explicit click, never automatic.
 - You are responsible for complying with recording-consent laws in your
   jurisdiction — some places require all parties to consent.

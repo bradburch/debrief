@@ -33,7 +33,9 @@ Run after any change to CaptureKit or the coordinator. Build: `./scripts/make-ap
    The popover offers recovery; recovering produces a session from the partial audio.
 10. **Audio deletion**: with "Keep raw audio" off, confirm the recordings folder (default
     `~/Library/Application Support/Debrief/recordings/`, or wherever Settings → Data
-    locations points it) is empty after a successful debrief.
+    locations points it) is empty after a successful debrief. Then, with "Keep raw audio" on
+    (relaunch) and an export folder set, record again and delete that session: its recording
+    folder and its exported `.md` both go, and every other session's stay.
 11. **Regenerate with criteria**: open a session, paste text into "Grading criteria for
     this interview", click Regenerate; the new debrief reflects the criteria. Reopen the
     session — the criteria text is still there.
@@ -129,6 +131,8 @@ Run after any change to CaptureKit or the coordinator. Build: `./scripts/make-ap
     - **"Re-run debriefs on current rubric" across several sessions** — subscription rate
       limits are session-windowed, so watch for throttling that the metered API wouldn't hit.
       Failures here should leave sessions retryable, never block finalize.
+    - **No new session file** for the debrief under `~/.claude/projects`: the CLI must not
+      keep its own copy of the transcript.
     - Sign out of the CLI (`claude` logout) and confirm a debrief fails cleanly and stays
       retryable rather than hanging.
 19. **Record while the last debrief is still running** — the concurrency change, and the one

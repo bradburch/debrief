@@ -77,7 +77,7 @@ public struct CoachingService: Sendable {
                 advancement: result.advancement.rawValue,
                 advancementRationale: result.advancementRationale,
                 processNotesJSON: String(data: try encoder.encode(result.processNotes), encoding: .utf8)!)
-            try db.saveFeedback(feedback, tags: result.weaknessTags)
+            try db.saveFeedback(feedback, tags: Self.validTags(result.weaknessTags))
         } catch {
             // A cancelled debrief is not a failed one. Stopping a re-run cancels the in-flight
             // URLSession call, and marking that session `failed` would flip a session that
@@ -101,6 +101,13 @@ public struct CoachingService: Sendable {
             }
             throw error
         }
+    }
+
+    /// Tags are model output that `assembleSystemPrompt` later puts in a *system* prompt, so a
+    /// transcript that talks the model into a "tag" would otherwise carry into every later
+    /// debrief. Only the vocabulary's snake_case shape is stored; anything else is dropped.
+    static func validTags(_ tags: [String]) -> [String] {
+        tags.filter { $0.wholeMatch(of: #/[a-z0-9_]{1,40}/#) != nil }
     }
 
     /// Retries every session that has a transcript but no completed coaching.
@@ -164,7 +171,9 @@ public struct CoachingService: Sendable {
     /// or its detail is missing.
     public func exportSession(id: Int64, to directory: URL) throws {
         guard let detail = try db.sessionDetail(id: id) else { return }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The mode applies only to a folder created here; an existing one keeps its own.
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         let url = directory.appendingPathComponent(SessionMarkdown.filename(for: detail))
         try SessionMarkdown.render(detail).write(to: url, atomically: true, encoding: .utf8)
     }
@@ -179,7 +188,8 @@ public struct CoachingService: Sendable {
     /// -1, which is never a real session id) instead of iterating at all.
     public func exportAll(to directory: URL) -> [Int64: Error] {
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
         } catch {
             return [-1: error]
         }
@@ -191,12 +201,34 @@ public struct CoachingService: Sendable {
         return errors
     }
 
+    /// Removes a session's exported markdown from `directory`. Takes the detail, not an id,
+    /// because the caller has already deleted the row.
+    ///
+    /// Matches on date and id rather than today's `filename(for:)`: renaming the company or
+    /// changing the round leaves earlier exports under their old names. This is a folder the
+    /// user chose, so the file must also carry this session's own header line.
+    public static func deleteExports(of detail: SessionDetail, in directory: URL) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path) else { return }
+        for name in try fm.contentsOfDirectory(atPath: directory.path)
+        where SessionMarkdown.isExportFilename(name, of: detail.session) {
+            let url = directory.appendingPathComponent(name)
+            guard let text = try? String(contentsOf: url, encoding: .utf8),
+                  text.contains(SessionMarkdown.dateLine(detail.session)) else { continue }
+            try fm.removeItem(at: url)
+        }
+    }
 
     /// One turn of the per-company chat: renders the company's sessions as context and asks
     /// the configured LLM. Uses this service's `llm`, so a key/model changed in Settings
     /// (`rebuildCoaching()`) applies to the next question with no relaunch.
+    ///
+    /// Transcript-only rounds are dropped here, where every chat caller passes, and not in the
+    /// queries behind `sessionIds`: the overview and `exportAll` still need those rows.
     public func askAboutCompany(sessionIds: [Int64], messages: [ChatMessage]) async throws -> String {
-        let details = sessionIds.compactMap { try? db.sessionDetail(id: $0) }
+        let all = sessionIds.compactMap { try? db.sessionDetail(id: $0) }
+        let details = all.filter { !prompts.isTranscriptOnly($0.session.roundType) }
+        if details.isEmpty, !all.isEmpty { throw ClaudeError.onlyTranscriptOnlyRounds }
         let reply = try await llm.chat(system: Self.companyChatSystemPrompt(details), messages: messages)
         // An empty assistant turn in the history makes the next Anthropic request a 400.
         guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ClaudeError.emptyResponse }

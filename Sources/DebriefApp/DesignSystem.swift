@@ -222,6 +222,38 @@ struct LevelMeter: View {
     }
 }
 
+// MARK: - Links in model-written text
+
+extension View {
+    /// For markdown an LLM wrote. Its link text says nothing reliable about where the link
+    /// goes, and the transcript it was written from is partly someone else's words, so a click
+    /// shows the real URL and asks first. Anything but http(s) is ignored.
+    func confirmsLinks() -> some View { modifier(ConfirmsLinks()) }
+}
+
+private struct ConfirmsLinks: ViewModifier {
+    @State private var pending: URL?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in
+                guard isWebLink(url) else { return .discarded }
+                pending = url
+                return .handled
+            })
+            .alert("Open this link?", isPresented: Binding(get: { pending != nil },
+                                                           set: { if !$0 { pending = nil } }),
+                   presenting: pending) { url in
+                Button("Open") { NSWorkspace.shared.open(url) }
+                Button("Cancel", role: .cancel) {}
+            } message: { url in
+                Text(verbatim: url.absoluteString)
+            }
+    }
+}
+
+func isWebLink(_ url: URL) -> Bool { ["http", "https"].contains(url.scheme?.lowercased()) }
+
 // MARK: - Flow layout
 
 /// Wraps its children onto as many lines as they need — tag rows that would otherwise run

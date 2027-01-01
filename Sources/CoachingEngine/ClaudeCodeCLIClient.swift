@@ -5,12 +5,21 @@ import os
 /// Coaching through the locally installed Claude Code CLI (`claude -p`), which authenticates
 /// with the user's Claude subscription instead of a pay-per-token API key.
 ///
-/// **Know what this trades away before choosing it.** Measured on macOS with CLI 2.1.220:
+/// **It runs with no tools, and that is a security boundary, not a token optimisation.**
+/// `claude -p` is an agent: by default it has Bash, file and web tools, the user's MCP servers
+/// and hooks, and whatever permissions their settings grant — and here its input is a
+/// transcript of what someone else said on a call. `arguments(model:systemPromptFile:)` turns
+/// all of that off and keeps the CLI from saving its own copy of the transcript under
+/// `~/.claude/projects`. An earlier version left tools on because turning them off measured a
+/// few thousand tokens worse on CLI 2.1.220 (a prompt-cache miss). Don't restore them for
+/// cost. Checked against a localhost stub on CLI 2.1.358: 12 tool definitions become 0, a
+/// user hook and an MCP server no longer start, no session file is written.
 ///
-/// - **~15–20k tokens of overhead per debrief.** Every `claude -p` call carries Claude Code's
-///   own system prompt and tool definitions. It is not removable: disabling all tools and
-///   passing a minimal system prompt measured *worse* (20,662 tokens vs 15,589), because
-///   changing the prefix breaks Claude Code's prompt cache and forces a full re-create.
+/// A CLI too old to know one of these flags exits non-zero with "unknown option". That is
+/// reported as `ClaudeError.cliFailed`; never retry without the flags.
+///
+/// **Know what this trades away before choosing it:**
+///
 /// - **No JSON schema.** The CLI has no equivalent of `AnthropicClient.outputSchema`, so the
 ///   response contract is enforced as prose plus an explicit key-set check — the same
 ///   mechanism `OpenAICompatibleClient` uses, shared via `decodeCoaching(from:dimensions:)`.
@@ -59,15 +68,15 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
 
     public func generateCoaching(systemPrompt: String, userMessage: String,
                                  dimensions: [String]) async throws -> CoachingResult {
-        // The rubric goes in --system-prompt (a few KB, comfortably under ARG_MAX) and the
-        // transcript goes on stdin, because a long interview can approach the 1MB argv limit.
+        // The rubric goes in a private file and the transcript on stdin; neither goes in argv,
+        // which any process on the Mac can read with `ps`.
         let system = systemPrompt + "\n\n" + OpenAICompatibleClient.formatAppendix(dimensions: dimensions)
         let result = try await resultText(system: system, stdin: userMessage)
         return try OpenAICompatibleClient.decodeCoaching(from: result, dimensions: dimensions)
     }
 
     /// `-p` is single-shot, so the history is flattened into one stdin prompt. The context
-    /// goes on stdin too, not in --system-prompt: a company's transcripts can pass ARG_MAX.
+    /// goes on stdin too, since it is the material being asked about, not instructions.
     public func chat(system: String, messages: [ChatMessage]) async throws -> String {
         let history = messages.map { "\($0.role == .user ? "User" : "Assistant"): \($0.content)" }
             .joined(separator: "\n\n")
@@ -76,14 +85,39 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
             stdin: "<context>\n\(system)\n</context>\n\n<conversation>\n\(history)\n</conversation>")
     }
 
-    /// Runs `claude -p` and unwraps the JSON envelope's `result` text.
-    func resultText(system: String, stdin: String) async throws -> String {
-        let output = try await run(arguments: [
+    /// The full argument list. See the type comment for why every restriction is here.
+    /// Not `--bare`: it reads only an API key, which would defeat the subscription path.
+    static func arguments(model: String, systemPromptFile: URL) -> [String] {
+        [
             "-p",
             "--output-format", "json",
             "--model", model,
-            "--system-prompt", system,
-        ], stdin: stdin)
+            "--system-prompt-file", systemPromptFile.path,
+            "--tools", "",              // no built-in tools
+            "--strict-mcp-config",      // no MCP servers (none are passed)
+            "--setting-sources", "",    // no user/project settings, so no hooks or permissions
+            "--no-session-persistence", // no transcript copy under ~/.claude/projects
+        ]
+    }
+
+    /// Runs `claude -p` and unwraps the JSON envelope's `result` text.
+    func resultText(system: String, stdin: String) async throws -> String {
+        // Private scratch space for one call: the prompt file, and an empty working directory
+        // so the CLI doesn't inherit ours (`/` when launched from Finder).
+        let fm = FileManager.default
+        let scratch = fm.temporaryDirectory.appendingPathComponent("debrief-claude-\(UUID().uuidString)")
+        let workDir = scratch.appendingPathComponent("cwd")
+        let promptFile = scratch.appendingPathComponent("system-prompt.txt")
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: scratch) }
+        guard fm.createFile(atPath: promptFile.path, contents: Data(system.utf8),
+                            attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+
+        let output = try await run(arguments: Self.arguments(model: model, systemPromptFile: promptFile),
+                                   stdin: stdin, currentDirectory: workDir)
 
         struct Envelope: Decodable {
             let result: String?
@@ -106,20 +140,27 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
     /// blocks writing, the parent blocks waiting for a child that will never exit.
     /// Internal rather than private so tests can drive it with a stand-in binary (`/bin/cat`)
     /// and push more than a pipe's worth of data through it without needing the CLI.
-    func run(arguments: [String], stdin: String) async throws -> Data {
+    func run(arguments: [String], stdin: String, currentDirectory: URL? = nil) async throws -> Data {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        if let currentDirectory { process.currentDirectoryURL = currentDirectory }
 
-        let outPipe = Pipe(), inPipe = Pipe()
+        let outPipe = Pipe(), errPipe = Pipe(), inPipe = Pipe()
         process.standardOutput = outPipe
-        process.standardError = Pipe()  // discard; the JSON envelope carries the error
+        // Kept, not discarded: a flag the installed CLI doesn't know is reported only here.
+        process.standardError = errPipe
         process.standardInput = inPipe
 
         let collector = OutputCollector()
         outPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if !chunk.isEmpty { collector.append(chunk) }
+        }
+        let errors = OutputCollector()
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if !chunk.isEmpty { errors.append(chunk) }
         }
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -133,6 +174,7 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
                 }
                 guard !alreadyResumed else { return }
                 outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
                 continuation.resume(with: outcome)
             }
 
@@ -144,8 +186,14 @@ public struct ClaudeCodeCLIClient: CoachingLLM {
                 let rest = (try? outPipe.fileHandleForReading.readToEnd()) ?? nil
                 if let rest, !rest.isEmpty { collector.append(rest) }
                 guard proc.terminationStatus == 0 else {
-                    finish(.failure(ClaudeError.httpStatus(Int(proc.terminationStatus),
-                                                           body: collector.string)))
+                    errPipe.fileHandleForReading.readabilityHandler = nil
+                    let errRest = (try? errPipe.fileHandleForReading.readToEnd()) ?? nil
+                    if let errRest, !errRest.isEmpty { errors.append(errRest) }
+                    let detail = errors.string.isEmpty ? collector.string : errors.string
+                    Self.logger.error("ClaudeCodeCLIClient: exit \(proc.terminationStatus, privacy: .public): \(detail, privacy: .private)")
+                    finish(.failure(ClaudeError.cliFailed(
+                        "exit \(proc.terminationStatus): "
+                        + detail.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))))
                     return
                 }
                 finish(.success(collector.data))

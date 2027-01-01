@@ -15,7 +15,8 @@ public final class AppDatabase: Sendable {
 
     public static func onDisk(at url: URL) throws -> AppDatabase {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
+                                                withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         return try AppDatabase(DatabaseQueue(path: url.path))
     }
 

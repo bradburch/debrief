@@ -37,6 +37,26 @@ public enum ClaudeError: Error, Equatable {
     case schemaEnforcementFailed
     case emptyResponse
     case chatUnsupported
+    /// The `claude` CLI exited non-zero; carries its own message.
+    case cliFailed(String)
+    /// Company chat was asked about rounds that must never reach an LLM, and no others.
+    case onlyTranscriptOnlyRounds
+}
+
+/// Only the cases a user can act on. The rest return nil and keep the system's default text.
+extension ClaudeError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .cliFailed(let detail) where detail.contains("unknown option"):
+            return "The installed Claude Code CLI is too old for Debrief. Run `claude update`, then retry. (\(detail))"
+        case .cliFailed(let detail):
+            return "The Claude Code CLI failed: \(detail)"
+        case .onlyTranscriptOnlyRounds:
+            return "These rounds are transcript-only, so they are never sent to an LLM."
+        default:
+            return nil
+        }
+    }
 }
 
 /// What one successful (HTTP 200) Messages API call reported, for callers that measure the

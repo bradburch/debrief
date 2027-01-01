@@ -26,7 +26,8 @@ public enum RecordingStore {
 
     public static func createSessionDirectory(root: URL = recordingsRoot()) throws -> URL {
         let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: false)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         return dir
     }
 
@@ -62,6 +63,20 @@ public enum RecordingStore {
             let dir = root.appendingPathComponent(name, isDirectory: false)
             guard let m = readManifest(in: dir) else { return nil }
             return m.finalized ? nil : dir
+        }
+    }
+
+    /// Directories holding the audio of one *finished* session, for deleting along with it.
+    ///
+    /// An unfinalized directory never matches, whatever its stamp says: it belongs to crash
+    /// recovery. `startedAt` has to agree as well as the id, because ids restart if the
+    /// database is ever recreated while old recordings stay on disk.
+    public static func finalizedDirectories(sessionId: Int64, startedAt: Date,
+                                            root: URL = recordingsRoot()) -> [URL] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        return names.map { root.appendingPathComponent($0, isDirectory: false) }.filter { dir in
+            guard let m = readManifest(in: dir), m.finalized, m.sessionId == sessionId else { return false }
+            return abs(m.startedAt.timeIntervalSince(startedAt)) < 1
         }
     }
 

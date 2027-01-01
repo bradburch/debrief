@@ -85,6 +85,8 @@ struct SessionsView: View {
                         .confirmationDialog(deleteTitle, isPresented: $confirmingDelete, titleVisibility: .visible) {
                             Button("Delete", role: .destructive, action: deleteSelected)
                             Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Saved audio and the exported Markdown file are deleted too. Audio kept by older versions of Debrief isn’t linked to a session and stays in the recordings folder.")
                         }
                         // `task(id:)`, not `onChange`: this List only exists once `rows` is
                         // non-empty, so on a Pipeline reveal it is built AFTER
@@ -170,10 +172,9 @@ struct SessionsView: View {
     }
 
     private func deleteSelected() {
-        for id in selection { try? env.db.deleteSession(id: id) }
+        env.deleteSessions(selection)
         selection = []
         reload()
-        env.refreshCompanies()
     }
 
     /// The shared `CoachingStatus.capsule` (DesignSystem.swift) — Queued / Writing… / Failed /
@@ -567,6 +568,7 @@ struct SessionDetailView: View {
             // Looser leading than body default: this is the one long-form read in the app.
             Text(LocalizedStringKey(f.proseDebrief))  // renders markdown
                 .textSelection(.enabled)
+                .confirmsLinks()
                 .lineSpacing(4)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }

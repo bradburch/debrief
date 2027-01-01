@@ -44,7 +44,8 @@ enum SecretStore {
 
     private static func write(_ all: [String: String]) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
+                                                withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         // umask 0o077 so the atomic write's temp file is born 0600 — a post-write
         // chmod leaves a 0644 window, and if it throws the file stays 0644 forever.
         // ponytail: umask is process-global; safe here because secrets are only ever

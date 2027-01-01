@@ -447,6 +447,52 @@ final class AppEnvironment: ObservableObject {
         refreshRecoverables()
     }
 
+    /// Deletes sessions along with their kept audio and exported markdown. The rows go first
+    /// and stay gone: a file that can't be removed is logged, never a reason to keep a session
+    /// the user deleted.
+    func deleteSessions(_ ids: Set<Int64>) {
+        for id in ids {
+            let detail = try? db.sessionDetail(id: id)
+            do {
+                try db.deleteSession(id: id)
+            } catch {
+                logger.error("could not delete session \(id, privacy: .public): \(error, privacy: .public)")
+                continue
+            }
+            guard let detail else { continue }
+            deleteAudio(of: detail.session, id: id)
+            if let dir = coordinator.exportDirectory() {
+                do { try CoachingService.deleteExports(of: detail, in: dir) } catch {
+                    logger.error("could not delete export of session \(id, privacy: .public): \(error, privacy: .public)")
+                }
+            }
+        }
+        refreshCompanies()
+        // Deleting a row whose directory never reached `finalized: true` un-suppresses that
+        // directory in the recovery scan (see `refreshRecoverables`). Show it now, so the
+        // leftover audio is offered for discard rather than turning up at the next launch.
+        refreshRecoverables()
+    }
+
+    /// Removes the session's finalized recording directory. One still claimed by a finalize
+    /// job (its debrief is being written) is left alone until the queue drains, then removed.
+    private func deleteAudio(of session: InterviewSession, id: Int64, afterFinalizes: Bool = false) {
+        let dirs = RecordingStore.finalizedDirectories(sessionId: id, startedAt: session.date, root: recordingsRoot)
+        for dir in dirs {
+            if coordinator.activeDirs.contains(dir.lastPathComponent) {
+                guard !afterFinalizes else { continue }
+                Task {
+                    await coordinator.awaitAllFinalizes()
+                    deleteAudio(of: session, id: id, afterFinalizes: true)
+                }
+                continue
+            }
+            do { try RecordingStore.deleteSession(at: dir) } catch {
+                logger.error("could not delete audio of session \(id, privacy: .public): \(error, privacy: .public)")
+            }
+        }
+    }
+
     // nonisolated so key resolution can run off the main thread; retained defensively —
     // the key is now a cheap SecretStore file read, no longer a Keychain call that
     // could block launch on an auth dialog (see SecretStore for why we left the Keychain).
@@ -509,6 +555,13 @@ final class AppEnvironment: ObservableObject {
                                       apiKey: SecretStore.read(key: "openai-compat-api-key") ?? "")
     }
 
+    /// True when `baseURL` would carry the transcript and API key unencrypted over a network.
+    nonisolated static func sendsUnencrypted(baseURL: String) -> Bool {
+        guard let url = URL(string: baseURL), url.scheme?.lowercased() == "http",
+              let host = url.host?.lowercased() else { return false }
+        return !["localhost", "127.0.0.1", "::1"].contains(host)
+    }
+
     /// Resolve off the main thread. Retained defensively — the key is now a cheap SecretStore
     /// file read, no longer a Keychain call that could block the Settings UI on an auth dialog.
     func rebuildCoaching() {
@@ -532,6 +585,9 @@ final class AppEnvironment: ObservableObject {
             let db = try AppDatabase.onDisk(at: loc.db.appendingPathComponent("debrief.sqlite"))
             let prompts = PromptStore(directory: loc.prompts)
             try prompts.ensureDefaults()
+            // Every one of these is Debrief's own folder (a relocated one is a subfolder it
+            // names inside the chosen parent). The export folder is the user's: never listed.
+            DataLocations.restrictPermissions([RecordingStore.appSupportRoot(), loc.audio, loc.db, loc.prompts])
             // Start with an empty-key client; the real LLM is resolved off-main below.
             // Coaching only runs long after launch (post-finalize), by which point the
             // real client has been swapped in.
