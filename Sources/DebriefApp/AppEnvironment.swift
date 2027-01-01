@@ -590,6 +590,11 @@ final class AppEnvironment: ObservableObject {
         UserDefaults.standard.string(forKey: "coachingModel") ?? AnthropicClient.defaultModel
     }
 
+    /// Settings → Transcription. An unrecognized stored value falls back to the default.
+    nonisolated static func resolveTranscriptionModel(in defaults: UserDefaults = .standard) -> WhisperModel {
+        defaults.string(forKey: "transcriptionModel").flatMap(WhisperModel.init) ?? .accurate
+    }
+
     nonisolated static func resolveLLM() -> CoachingLLM {
         let d = UserDefaults.standard
         // Subscription-backed path: shells out to the Claude Code CLI instead of billing an
@@ -665,9 +670,19 @@ final class AppEnvironment: ObservableObject {
             let coaching = CoachingService(db: db, prompts: prompts,
                                            llm: AnthropicClient(apiKey: "", model: resolveModel()))
             let keepAudio = UserDefaults.standard.bool(forKey: "keepAudioAfterTranscription")
+            // Read once per launch, never swapped live: one interview's chunks must all go
+            // through one model. Switching mid-call to a model that then can't be downloaded
+            // would leave half a transcript that still finalizes as a success.
+            let model = resolveTranscriptionModel()
+            let transcriber = WhisperTranscriber(model: model)
+            // A model the user just opted into isn't on disk yet: fetch and compile it now
+            // (minutes) rather than in the middle of their next call. Failure is logged by the
+            // transcriber and retried on first use. The default model only ever downloads on
+            // first use, as the README's privacy section says.
+            if model != .accurate { Task.detached { try? await transcriber.prepare() } }
             let coordinator = RecordingCoordinator(
                 db: db, coaching: coaching,
-                transcriber: WhisperTranscriber(model: .accurate),
+                transcriber: transcriber,
                 makeMicRecorder: { MicRecorder(writer: $0) },
                 makeSystemRecorder: { SystemAudioRecorder(writer: $0) },
                 recordingsRoot: loc.audio,

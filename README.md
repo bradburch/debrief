@@ -98,7 +98,10 @@ to *Debrief* instead of your terminal.
 3. **First transcription downloads a model.** The first time Debrief
    transcribes audio, WhisperKit fetches its speech-recognition model (a
    few hundred MB) from Hugging Face — this needs network access once. After
-   that, transcription runs fully offline.
+   that, the model loads from disk and transcription makes no network calls.
+   **Settings → Transcription** offers a larger, more accurate model
+   (Large v3 Turbo, 626 MB); choosing it downloads that one, once, at the next
+   launch.
 
 ## Using it
 
@@ -181,9 +184,10 @@ for a single session.
 - **Audio never leaves your machine.** Transcription runs fully on-device via
   WhisperKit; raw audio is deleted after a successful transcript by default
   (toggle in Settings). The one exception is a one-time setup step, not an
-  ongoing one: the first time you transcribe, WhisperKit fetches its speech
-  model from Hugging Face over the network. Once that model is cached, every
-  transcription — and your actual interview audio — stays fully offline.
+  ongoing one: the first time you use a speech model, WhisperKit fetches it
+  from Hugging Face over the network. Once that model is cached, Debrief loads
+  it from disk without contacting Hugging Face, and every transcription — and
+  your actual interview audio — stays fully offline.
 - **Text is sent to the coaching provider you choose.** A debrief sends the
   transcript, company, round type, duration, your notes (including any calendar
   notes you pre-filled), your grading criteria, and recent weakness tags.
@@ -220,7 +224,7 @@ Swift Package, no `.xcodeproj`. Five targets:
 # Unit tests (fast; skips the model-download integration test)
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --skip IntegrationTests
 
-# Real end-to-end WhisperKit test (downloads a model on first run)
+# Real end-to-end WhisperKit test (downloads the default model if it isn't cached)
 DEBRIEF_RUN_INTEGRATION=1 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   swift test --filter WhisperIntegrationTests
 ```

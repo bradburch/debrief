@@ -11,11 +11,11 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
-        .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.9.0"),
+        .package(url: "https://github.com/argmaxinc/argmax-oss-swift.git", from: "1.2.0"),
     ],
     targets: [
         .target(name: "Store", dependencies: [.product(name: "GRDB", package: "GRDB.swift")]),
-        .target(name: "Transcriber", dependencies: [.product(name: "WhisperKit", package: "WhisperKit")]),
+        .target(name: "Transcriber", dependencies: [.product(name: "WhisperKit", package: "argmax-oss-swift")]),
         .target(name: "CoachingEngine", dependencies: ["Store"]),
         .target(name: "CaptureKit", dependencies: []),
         .executableTarget(
