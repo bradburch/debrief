@@ -62,7 +62,9 @@ public struct FinalizeJob: Identifiable, Equatable, Sendable {
     public let company: String
     public internal(set) var status: String
     public internal(set) var progress: TranscribeProgress?
-    /// Non-nil only on a failed finalize; the audio is kept in `dir` when it is.
+    /// What went wrong, ready to show; the audio is kept in `dir` whenever this is non-nil.
+    /// Usually a finalize that failed outright. With a `sessionId` as well, the debrief landed
+    /// but part of the audio couldn't be transcribed.
     public internal(set) var failure: String?
     public internal(set) var sessionId: Int64?
     public internal(set) var isFinished = false
@@ -518,7 +520,16 @@ public final class RecordingCoordinator: ObservableObject {
             // Cache only on success; a thrown failure stays uncached so it is retried
             // (here on the next poll, and again at finalize). A successful-but-empty
             // result caches as [] and counts as done.
-            guard let segments = try? await transcriber.transcribe(wavURL: url) else { continue }
+            let segments: [TimedText]
+            do {
+                segments = try await transcriber.transcribe(wavURL: url)
+            } catch is SpeechModelUnavailable {
+                // Every other chunk would fail the same way, each after trying the download
+                // again. The next poll is soon enough, and finalize reports it if it lasts.
+                break
+            } catch {
+                continue
+            }
             guard live?.key == owner else { return }
             live?.chunkTranscripts[url.lastPathComponent] = segments
         }
@@ -743,9 +754,10 @@ public final class RecordingCoordinator: ObservableObject {
                 $0.status = "Transcribing…"
                 $0.progress = TranscribeProgress(done: 0, total: micChunks.count + sysChunks.count)
             }
-            let you = await transcribeStream(chunks: micChunks, cache: cache, jobId: jobId)
-            let them = await transcribeStream(chunks: sysChunks, cache: cache, jobId: jobId)
-            let lines = TranscriptMerger.merge(you: you, them: them)
+            let you = try await transcribeStream(chunks: micChunks, cache: cache, jobId: jobId)
+            let them = try await transcribeStream(chunks: sysChunks, cache: cache, jobId: jobId)
+            let failedChunks = you.failedChunks + them.failedChunks
+            let lines = TranscriptMerger.merge(you: you.segments, them: them.segments)
 
             updateJob(jobId) { $0.status = "Saving…" }
             let company = try db.fetchOrCreateCompany(named: metadata.company)
@@ -776,15 +788,28 @@ public final class RecordingCoordinator: ObservableObject {
             // interview it never saw.
             guard inserted > 0 else { throw FinalizeError.noSpeechInRecording }
             segmentsInserted = true
-            // `try?`, unlike the writes above: by this point the session and its transcript are
-            // in the database, which is the truth — the manifest is only a hint to the recovery
-            // scan, and the scan's own `sessionHasTranscript` filter already suppresses this
-            // directory whether or not the stamp lands. Throwing here would route into the
-            // catch, report a finished debrief as "Failed", and (with audio kept) offer the
-            // same interview for recovery again, inserting it twice.
-            try? RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: true,
-                                                    sessionId: session.id), in: dir)
-            if deleteAudioOnSuccess { try? RecordingStore.deleteSession(at: dir) }
+            var gaps: String?
+            if failedChunks == 0 {
+                // `try?`, unlike the writes above: by this point the session and its transcript are
+                // in the database, which is the truth — the manifest is only a hint to the recovery
+                // scan, and the scan's own `sessionHasTranscript` filter already suppresses this
+                // directory whether or not the stamp lands. Throwing here would route into the
+                // catch, report a finished debrief as "Failed", and (with audio kept) offer the
+                // same interview for recovery again, inserting it twice.
+                try? RecordingStore.writeManifest(.init(startedAt: startedAt, finalized: true,
+                                                        sessionId: session.id), in: dir)
+                if deleteAudioOnSuccess { try? RecordingStore.deleteSession(at: dir) }
+            } else {
+                // What those chunks hold exists nowhere else now, so the audio stays whatever the
+                // keep-audio setting says, and the directory stays unfinalized with the stamp
+                // above. That pair is not offered for recovery while this session has its
+                // transcript, so the interview can't land twice, but is offered again once the
+                // session is deleted — the way to retry. Finalized, it would be removed along
+                // with the session instead.
+                let total = micChunks.count + sysChunks.count
+                logger.error("\(failedChunks, privacy: .public) of \(total, privacy: .public) chunks not transcribed; keeping \(dir.lastPathComponent, privacy: .public)")
+                gaps = "\(failedChunks) of \(total) pieces of audio couldn’t be transcribed, so this transcript has gaps. The audio is kept. To try again, delete this session, then recover the recording."
+            }
 
             updateJob(jobId) { $0.status = "Coaching…" }
             try? await coaching.coach(sessionId: session.id!)  // failure leaves session retryable
@@ -795,7 +820,7 @@ public final class RecordingCoordinator: ObservableObject {
                 try? coaching.exportSession(id: session.id!, to: exportDir)
             }
 
-            finishJob(jobId, sessionId: session.id, status: "Debriefed \(metadata.company)")
+            finishJob(jobId, sessionId: session.id, status: "Debriefed \(metadata.company)", failure: gaps)
             return session.id
         } catch {
             // If the session row was inserted but its segments never made it in,
@@ -831,28 +856,48 @@ public final class RecordingCoordinator: ObservableObject {
     /// transcribes chunks not yet cached (the final partial chunk, an un-polled tail,
     /// or — on crash recovery — every chunk, since a fresh process has no cache). Cached
     /// times are relative to their own chunk, so they take the same offset.
+    ///
+    /// A chunk that fails contributes no text and is counted, which is what keeps its audio
+    /// from being deleted; one that decodes to no speech is not a failure. An unusable speech
+    /// model throws instead: no chunk can succeed without it.
     private func transcribeStream(chunks: [URL], cache: [String: [TimedText]],
-                                  jobId: UUID) async -> [TimedText] {
+                                  jobId: UUID) async throws -> (segments: [TimedText], failedChunks: Int) {
+        // Before anything measures or decodes the chunks. The caller holds this directory's
+        // claim, so no recorder is still writing them. One that can't be repaired has to count
+        // as failed here, because the transcriber would call it a success with nothing in it.
+        let unreadable = Set(chunks.filter { url in
+            do { try RecordingStore.repairHeader(ofChunk: url); return false } catch {
+                logger.error("could not repair \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
+                return true
+            }
+        })
         var all: [TimedText] = []
+        var failedChunks = 0
         let offsets = RecordingStore.chunkStartTimes(chunks, nominalDuration: chunkDuration)
         for (url, offset) in zip(chunks, offsets) {
-            let segments: [TimedText]
+            var segments: [TimedText] = []
             if let cached = cache[url.lastPathComponent] {
                 segments = cached
-            } else if let fresh = try? await transcriber.transcribe(wavURL: url) {
-                segments = fresh
+            } else if unreadable.contains(url) {
+                failedChunks += 1
             } else {
-                // ponytail: base.en fallback removed. A chunk that fails the accurate
-                // model both live and here yields empty text; failures are correlated
-                // (same audio/lib), so this is rare. Upgrade path: re-add a lighter
-                // fallback model only if empties show up in practice.
-                segments = []
+                do {
+                    segments = try await transcriber.transcribe(wavURL: url)
+                } catch let error as SpeechModelUnavailable {
+                    throw error
+                } catch {
+                    // ponytail: base.en fallback removed. Failures are correlated (same
+                    // audio/lib), so this is rare. Upgrade path: re-add a lighter fallback
+                    // model only if gaps show up in practice.
+                    logger.error("could not transcribe \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
+                    failedChunks += 1
+                }
             }
             all += segments.map { TimedText(start: $0.start + offset, text: $0.text) }
             updateJob(jobId) { job in
                 job.progress = job.progress.map { TranscribeProgress(done: $0.done + 1, total: $0.total) }
             }
         }
-        return all
+        return (all, failedChunks)
     }
 }

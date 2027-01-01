@@ -59,9 +59,8 @@ public enum RecordingStore {
     ///
     /// `nominalDuration` stands in for a chunk whose length is unknowable: one missing from
     /// the numbering, or one that reads as empty or not at all. Only a full chunk is ever
-    /// followed by another, so nominal is the right guess for it. (The one chunk that normally
-    /// does read as empty is the last before a crash, whose header was never finished, and
-    /// nothing comes after that one to be displaced.)
+    /// followed by another, so nominal is the right guess for it. (The last chunk before a
+    /// crash reads as empty too, until `repairHeader` has been over it.)
     public static func chunkStartTimes(_ chunks: [URL], nominalDuration: TimeInterval) -> [TimeInterval] {
         var start: TimeInterval = 0
         var nextIndex = 0
@@ -84,6 +83,47 @@ public enum RecordingStore {
     private static func duration(ofChunk url: URL) -> TimeInterval? {
         guard let file = try? AVAudioFile(forReading: url), file.length > 0 else { return nil }
         return Double(file.length) / file.fileFormat.sampleRate
+    }
+
+    /// Finishes the header of a chunk whose writer never got to close it.
+    ///
+    /// `AVAudioFile` puts samples on disk as they arrive but their count only at close, so the
+    /// chunk being written when the app dies claims 0 bytes of audio in front of up to 30s of
+    /// it. That is corrected in the file, not in how we read it: WhisperKit opens the file
+    /// itself, and a 0-frame one comes back as a *successful*, empty transcript.
+    ///
+    /// Call it only on a directory claimed for a finalize, because a chunk still being recorded
+    /// looks exactly the same. It overwrites the two size fields and never the audio, and a
+    /// chunk whose header agrees with its file is not even opened for writing. The data size
+    /// goes last, so an interrupted repair still reads as unfinished and is done again.
+    ///
+    /// Throws if the file can't be read, or needs repairing and can't be. Anything not laid
+    /// out like the WAVs `WavChunkWriter` produces is left alone for the transcriber to judge.
+    public static func repairHeader(ofChunk url: URL) throws {
+        let reader = try FileHandle(forReadingFrom: url)
+        defer { try? reader.close() }
+        let head = [UInt8](try reader.read(upToCount: 8_192) ?? Data())   // audio starts at 4096
+        let fileSize = Int(try reader.seekToEnd())
+
+        func tag(_ at: Int) -> String { String(decoding: head[at..<at + 4], as: UTF8.self) }
+        func size(_ at: Int) -> Int { (0..<4).reduce(0) { $0 | Int(head[at + $1]) << (8 * $1) } }
+        guard head.count >= 12, tag(0) == "RIFF", tag(8) == "WAVE" else { return }
+        var at = 12
+        while at + 8 <= head.count, tag(at) != "data" { at += 8 + size(at + 4) + size(at + 4) % 2 }
+        guard at + 8 <= head.count else { return }
+
+        let audioStart = at + 8
+        let claimed = size(at + 4)
+        let onDisk = fileSize - audioStart
+        let wholeFrames = onDisk - onDisk % Int(CaptureAudio.format.streamDescription.pointee.mBytesPerFrame)
+        guard claimed == 0 || claimed > onDisk, claimed != wholeFrames else { return }
+
+        let writer = try FileHandle(forWritingTo: url)
+        defer { try? writer.close() }
+        for (value, offset) in [(audioStart - 8 + wholeFrames, 4), (wholeFrames, at + 4)] {
+            try writer.seek(toOffset: UInt64(offset))
+            try writer.write(contentsOf: withUnsafeBytes(of: UInt32(clamping: value).littleEndian) { Data($0) })
+        }
     }
 
     public static func unfinalizedSessions(root: URL = recordingsRoot()) -> [URL] {

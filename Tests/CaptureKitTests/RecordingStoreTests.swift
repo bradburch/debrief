@@ -79,6 +79,91 @@ final class RecordingStoreTests: XCTestCase {
         assertEqual(startTimes(in: damaged), [0, 3.25, 6.25, 9.25])
     }
 
+    // MARK: - Chunks a crash left unclosed
+
+    /// The same audio twice: as it was on disk while still being written, which is what a crash
+    /// leaves behind, and as a normal close finished it.
+    private func crashedAndClosed(frames: Int, in dir: URL, name: String = "mic-0000.wav") throws
+        -> (crashed: URL, closed: Data) {
+        let url = dir.appendingPathComponent("open.tmp.wav")
+        var file: AVAudioFile? = try AVAudioFile(forWriting: url, settings: CaptureAudio.wavSettings,
+                                                 commonFormat: .pcmFormatInt16, interleaved: true)
+        let buf = AVAudioPCMBuffer(pcmFormat: CaptureAudio.format, frameCapacity: AVAudioFrameCount(frames))!
+        buf.frameLength = buf.frameCapacity
+        for i in 0..<frames { buf.int16ChannelData![0][i] = Int16(i % 1_000 + 1) }
+        try file!.write(from: buf)
+        let crashed = dir.appendingPathComponent(name)
+        try FileManager.default.copyItem(at: url, to: crashed)
+        file = nil
+        defer { try? FileManager.default.removeItem(at: url) }
+        return (crashed, try Data(contentsOf: url))
+    }
+
+    private func frames(_ url: URL) throws -> Int { Int(try AVAudioFile(forReading: url).length) }
+
+    func testRepairGivesACrashedChunkTheHeaderACloseWouldHave() throws {
+        let dir = try RecordingStore.createSessionDirectory(root: root)
+        let (crashed, closed) = try crashedAndClosed(frames: 7_001, in: dir)
+        XCTAssertEqual(try frames(crashed), 0, "not the damage a crash does; this test proves nothing")
+
+        try RecordingStore.repairHeader(ofChunk: crashed)
+
+        XCTAssertEqual(try frames(crashed), 7_001)
+        XCTAssertEqual(try Data(contentsOf: crashed), closed)
+    }
+
+    /// The last write can be cut anywhere, including between the two bytes of a sample.
+    func testRepairRoundsDownToAWholeFrame() throws {
+        let dir = try RecordingStore.createSessionDirectory(root: root)
+        let (crashed, closed) = try crashedAndClosed(frames: 7_001, in: dir)
+        try (try Data(contentsOf: crashed) + [0x7F]).write(to: crashed)
+        try RecordingStore.repairHeader(ofChunk: crashed)
+        XCTAssertEqual(try frames(crashed), 7_001)
+        XCTAssertEqual(try Data(contentsOf: crashed), closed + [0x7F], "only the header may change")
+
+        // The other disagreement: a header promising more than the file holds.
+        let short = dir.appendingPathComponent("mic-0001.wav")
+        try closed.dropLast(1_001).write(to: short)   // 500 frames and half of another
+        try RecordingStore.repairHeader(ofChunk: short)
+        XCTAssertEqual(try frames(short), 6_500)
+        let size = try Data(contentsOf: short)[4_092..<4_096]
+        XCTAssertEqual(size.reversed().reduce(0) { $0 << 8 | Int($1) }, 13_000)
+    }
+
+    /// Read-only as well as compared, so that even opening one of these for writing would throw.
+    func testRepairNeverWritesToAFileThatDoesNotNeedIt() throws {
+        let dir = try RecordingStore.createSessionDirectory(root: root)
+        try writeChunks(seconds: [1.3, 0], in: dir)   // full, and closed with no audio
+        for (name, bytes) in [("mic-0002.wav", "not audio"), ("mic-0003.wav", ""), ("mic-0004.wav", "RIFF1234WAVEfmt ")] {
+            try Data(bytes.utf8).write(to: dir.appendingPathComponent(name))
+        }
+        // More in the file than audio: those extra bytes are not samples.
+        try (try Data(contentsOf: dir.appendingPathComponent("mic-0000.wav")) + Data("LIST\u{4}\0\0\0abcd".utf8))
+            .write(to: dir.appendingPathComponent("mic-0005.wav"))
+        let urls = RecordingStore.chunkURLs(in: dir, prefix: "mic")
+        XCTAssertEqual(urls.count, 6)
+        for url in urls {
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+            let before = try Data(contentsOf: url)
+            XCTAssertNoThrow(try RecordingStore.repairHeader(ofChunk: url), url.lastPathComponent)
+            XCTAssertEqual(try Data(contentsOf: url), before, url.lastPathComponent)
+        }
+        let (crashed, _) = try crashedAndClosed(frames: 100, in: dir, name: "sys-0000.wav")
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: crashed.path)
+        XCTAssertThrowsError(try RecordingStore.repairHeader(ofChunk: crashed), "a failed repair must not pass for a good one")
+    }
+
+    func testChunkStartTimesCountARepairedChunkAtItsRealLength() throws {
+        let dir = try RecordingStore.createSessionDirectory(root: root)
+        let (crashed, _) = try crashedAndClosed(frames: 52_000, in: dir)   // 3.25s
+        try writeChunks(seconds: [1], in: root)
+        try FileManager.default.copyItem(at: root.appendingPathComponent("mic-0000.wav"),
+                                         to: dir.appendingPathComponent("mic-0001.wav"))
+        assertEqual(startTimes(in: dir), [0, 3])
+        try RecordingStore.repairHeader(ofChunk: crashed)
+        assertEqual(startTimes(in: dir), [0, 3.25])
+    }
+
     /// What may be deleted along with a session: its own finished recording and nothing else.
     func testFinalizedDirectoriesMatchesOnlyThisSessionsFinishedRecording() throws {
         let start = Date(timeIntervalSince1970: 1_700_000_000)

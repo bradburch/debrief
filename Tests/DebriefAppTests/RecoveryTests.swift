@@ -168,4 +168,57 @@ final class RecoveryTests: XCTestCase {
         // nothing left to recover, though, because the audio is gone.
         XCTAssertTrue(RecordingStore.unfinalizedSessions(root: root).isEmpty)
     }
+
+    /// The chunk being written at the crash has its audio on disk behind a header that says
+    /// there is none, which a transcriber reports as silence rather than as an error: the end
+    /// of the interview went missing and the audio was then deleted as fully transcribed.
+    func testRecoveryIncludesTheChunkThatWasBeingWritten() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let db = try AppDatabase.inMemory()
+
+        /// One closed 1s chunk and one unclosed 0.5s chunk per stream.
+        func seedCrashedDir() throws -> URL {
+            let dir = try seedOrphanDir(root: root)
+            for prefix in ["mic", "sys"] {
+                let open = root.appendingPathComponent("open.wav")
+                let file = try AVAudioFile(forWriting: open, settings: CaptureAudio.wavSettings,
+                                           commonFormat: .pcmFormatInt16, interleaved: true)
+                let buf = AVAudioPCMBuffer(pcmFormat: CaptureAudio.format, frameCapacity: 8_000)!
+                buf.frameLength = 8_000
+                try file.write(from: buf)
+                // Copied while `file` is still open: exactly what a killed process leaves.
+                try withExtendedLifetime(file) {
+                    try FileManager.default.copyItem(at: open, to: dir.appendingPathComponent("\(prefix)-0001.wav"))
+                }
+                try FileManager.default.removeItem(at: open)
+            }
+            return dir
+        }
+        func recover(_ dir: URL) async throws -> (text: String, job: FinalizeJob) {
+            let coordinator = try makeCoordinator(root: root, db: db, transcriber: ScriptedTranscriber())
+            let job = try XCTUnwrap(coordinator.finalizeFromDisk(
+                dir: dir, startedAt: Date(), metadata: .init(company: "Acme", roundType: .technical, notes: "")))
+            let finished = await coordinator.awaitFinalize(job)
+            let detail = try XCTUnwrap(db.sessionDetail(id: try XCTUnwrap(finished)))
+            return (detail.segments.map(\.text).joined(separator: " "), try XCTUnwrap(coordinator.finalizeJobs.first))
+        }
+
+        let dir = try seedCrashedDir()
+        let whole = try await recover(dir)
+        for chunk in ["mic-0000.wav:16000", "mic-0001.wav:8000", "sys-0000.wav:16000", "sys-0001.wav:8000"] {
+            XCTAssertTrue(whole.text.contains("\(dir.lastPathComponent)/\(chunk)"), "\(chunk) missing from: \(whole.text)")
+        }
+        XCTAssertNil(whole.job.failure)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+
+        // A header that can't be repaired must not pass for a silent chunk.
+        let stuck = try seedCrashedDir()
+        let chunk = stuck.appendingPathComponent("sys-0001.wav")
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: chunk.path)
+        let partial = try await recover(stuck)
+        XCTAssertFalse(partial.text.contains("sys-0001.wav"))
+        XCTAssertNotNil(partial.job.failure)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chunk.path), "untranscribed audio was deleted")
+    }
 }

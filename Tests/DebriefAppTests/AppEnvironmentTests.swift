@@ -297,6 +297,78 @@ final class AppEnvironmentTests: XCTestCase {
         }
     }
 
+    /// With no usable speech model the reason has to reach the user — "check the mic" sends
+    /// them after the wrong thing — and the interview has to stay recoverable, by both ways in.
+    func testMissingSpeechModelFailsTheFinalizeAndKeepsTheRecordingRecoverable() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot()
+        let transcriber = ScriptedTranscriber(modelMissing: true)
+        let env = try makeEnv(db: db, root: root, transcriber: transcriber)
+        func assertFailed(_ path: String) async throws -> URL {
+            await env.coordinator.awaitAllFinalizes()
+            let job = try XCTUnwrap(env.coordinator.finalizeJobs.last)
+            let failure = try XCTUnwrap(job.failure, path)
+            XCTAssertTrue(failure.contains(try XCTUnwrap(ScriptedTranscriber.noModel.errorDescription)), "\(path): \(failure)")
+            XCTAssertNil(job.sessionId, path)
+            XCTAssertTrue(env.coordinator.activeDirs.isEmpty, "\(path): claim not released")
+            XCTAssertTrue(try db.allSessionSummaries().isEmpty, path)
+            XCTAssertNil(try db.findCompany(named: "Acme"), path)
+            try await waitUntil("\(path): audio not offered for recovery") { env.recoverableSessions.count == 1 }
+            XCTAssertEqual(RecordingStore.chunkURLs(in: env.recoverableSessions[0], prefix: "mic").count, 2, path)
+            return env.recoverableSessions[0]
+        }
+
+        await env.startRecording()
+        env.recordCompany = "Acme"
+        await env.stopAndDebrief()
+        let dir = try await assertFailed("live stop")
+
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        XCTAssertTrue(env.recoverableSessions.isEmpty)
+        _ = try await assertFailed("recovery")
+
+        transcriber.heal()
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .behavioral, notes: ""))
+        await env.coordinator.awaitAllFinalizes()
+        XCTAssertNotNil(env.coordinator.finalizeJobs.last?.sessionId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    /// The life of a recording kept because part of it couldn't be transcribed. It must not be
+    /// offered while its session exists (recovering it would add the interview twice), nor be
+    /// swept at launch, nor go with the session when that is deleted: deleting it is how the
+    /// audio comes back for another try.
+    func testAPartlyTranscribedRecordingIsRetriedByDeletingItsSession() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot()
+        let transcriber = ScriptedTranscriber(failing: ["sys-0000.wav"])
+        let env = try makeEnv(db: db, root: root, transcriber: transcriber)
+        let dir = try seedOrphanDir(root: root)
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
+        await env.coordinator.awaitAllFinalizes()
+        let id = try XCTUnwrap(env.coordinator.finalizeJobs.last?.sessionId)
+        env.refreshRecoverables()
+        XCTAssertTrue(env.recoverableSessions.isEmpty, "would add the same interview twice")
+
+        let relaunched = try makeEnv(db: db, root: root, transcriber: transcriber)
+        XCTAssertTrue(relaunched.recoverableSessions.isEmpty)
+        XCTAssertEqual(RecordingStore.chunkURLs(in: dir, prefix: "sys").count, 1, "the launch sweep took it")
+
+        relaunched.deleteSessions([id])
+        XCTAssertEqual(relaunched.recoverableSessions, [dir])
+        XCTAssertEqual(RecordingStore.directoriesPendingDeletion(root: root), [])
+        _ = try makeEnv(db: db, root: root, transcriber: transcriber)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path), "the launch sweep took it")
+
+        transcriber.heal()
+        await relaunched.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
+        await relaunched.coordinator.awaitAllFinalizes()
+        let retried = try XCTUnwrap(relaunched.coordinator.finalizeJobs.last?.sessionId)
+        XCTAssertEqual(try XCTUnwrap(db.sessionDetail(id: retried)).segments.count, 2)
+        XCTAssertEqual(try db.allSessionSummaries().count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
     /// Recovery skips a directory whose transcript already landed — but a session ROW alone
     /// is not that. A crash between the session insert and the segment insert leaves an empty
     /// row, which the coaching sweeps skip for having no transcript; if recovery also skipped
