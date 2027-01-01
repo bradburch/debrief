@@ -202,8 +202,10 @@ for a single session.
   call, no OAuth token, even for a Google account added in System Settings.
   Fields you pre-fill from it are then sent with the transcript, as above.
 - **Deleting a session** also deletes its saved audio and its file in the
-  current export folder. Audio kept by older versions isn't linked to a session
-  and stays in the recordings folder.
+  current export folder. The exception is a recording whose transcript has gaps:
+  its audio is kept and comes back as an unsaved recording, to retry or discard.
+  Audio kept by older versions isn't linked to a session and stays in the
+  recordings folder.
 - Recording is always an explicit click, never automatic.
 - You are responsible for complying with recording-consent laws in your
   jurisdiction — some places require all parties to consent.

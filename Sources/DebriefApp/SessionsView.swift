@@ -86,7 +86,7 @@ struct SessionsView: View {
                             Button("Delete", role: .destructive, action: deleteSelected)
                             Button("Cancel", role: .cancel) {}
                         } message: {
-                            Text("Saved audio and the exported Markdown file are deleted too. Audio kept by older versions of Debrief isn’t linked to a session and stays in the recordings folder.")
+                            Text("Saved audio and the exported Markdown file are deleted too. A recording whose transcript has gaps keeps its audio and comes back as an unsaved recording, to retry or discard. Audio kept by older versions of Debrief isn’t linked to a session and stays in the recordings folder.")
                         }
                         // `task(id:)`, not `onChange`: this List only exists once `rows` is
                         // non-empty, so on a Pipeline reveal it is built AFTER
