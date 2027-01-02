@@ -184,8 +184,11 @@ struct PlannedCallsSection: View {
 /// annotations is exactly the case this menu exists to cover.
 struct PrefillMenu: View {
     @EnvironmentObject var env: AppEnvironment
+    /// The recovery prompt passes true: it also offers plans past the 24h grace.
+    var includeOldPlans = false
     let onPlanned: (PlannedCall) -> Void
     let onCalendar: (UpcomingInterview) -> Void
+    private var plans: [PlannedCall] { includeOldPlans ? env.recoveryPlans : env.plannedCalls }
 
     /// Renders nothing when there is nothing to offer — which is also why it carries no
     /// refresh of its own: an `.onAppear` on a view that resolves to no content is exactly
@@ -193,12 +196,12 @@ struct PrefillMenu: View {
     /// shows this menu refreshes first (`startRecording`, `RecoveryPrompt.onAppear`), on top
     /// of the refreshes at launch and after every save or delete.
     var body: some View {
-        if !env.plannedCalls.isEmpty || !env.upcoming.isEmpty {
+        if !plans.isEmpty || !env.upcoming.isEmpty {
             Menu("Pre-fill") {
-                ForEach(env.plannedCalls) { plan in
+                ForEach(plans) { plan in
                     Button { onPlanned(plan) } label: { Self.label(for: plan) }
                 }
-                if !env.plannedCalls.isEmpty, !env.upcoming.isEmpty { Divider() }
+                if !plans.isEmpty, !env.upcoming.isEmpty { Divider() }
                 ForEach(env.upcoming, id: \.self) { item in
                     Button { onCalendar(item) } label: {
                         Text(verbatim: item.company) + Text(" — ") + Text(item.start, style: .time)

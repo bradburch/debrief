@@ -40,6 +40,9 @@ final class AppEnvironment: ObservableObject {
     /// Calls the user planned ahead of time (Store's `plannedCall` table), offered in the
     /// same pre-fill menu as the calendar entries and shown as a small upcoming list.
     @Published private(set) var plannedCalls: [PlannedCall] = []
+    /// Every plan still in the table (up to the 30-day purge), for the recovery prompt only:
+    /// a recording recovered days later must still find the plan it was kept for.
+    @Published private(set) var recoveryPlans: [PlannedCall] = []
 
     /// The planned call whose metadata is currently in the stop-form, if any. Consumed at
     /// stop: the row is deleted only once its finalize has actually produced a session id.
@@ -67,6 +70,8 @@ final class AppEnvironment: ObservableObject {
 
     func refreshPlannedCalls() {
         plannedCalls = (try? db.plannedCalls()) ?? []
+        // ponytail: reuses the 24h-grace query with the clock wound back 29 days.
+        recoveryPlans = (try? db.plannedCalls(now: Date().addingTimeInterval(-29 * 86_400))) ?? []
         refreshCompanies()
     }
 
