@@ -18,6 +18,9 @@ final class AppEnvironment: ObservableObject {
     let coordinator: RecordingCoordinator
     @Published var callDetected = false
     @Published var recoverableSessions: [URL] = []
+    /// Sessions whose audio is still on disk, unfinalized: the transcript has gaps (or the app
+    /// died before the directory was closed). Derived from disk so it survives a relaunch.
+    @Published var sessionsWithKeptAudio: Set<Int64> = []
     // Stop-form fields shared by the menu-bar popover and the in-window recording bar,
     // so metadata typed in one surface isn't lost when the recording is stopped from the
     // other (both bind to these instead of keeping private @State). roundType stays sticky
@@ -355,6 +358,10 @@ final class AppEnvironment: ObservableObject {
         guard let id, let job else { return }
         planConsumptions.append(Task { [weak self] in
             guard let self, await self.coordinator.awaitFinalize(job) != nil else { return }
+            // A session that landed with gaps is retried by deleting it and recovering the
+            // audio, and that prompt pre-fills from the plan — so the plan stays until then.
+            guard let finished = self.coordinator.finalizeJobs.first(where: { $0.id == job }),
+                  finished.failure == nil else { return }
             self.deletePlannedCall(id: id)
         })
     }
@@ -470,11 +477,19 @@ final class AppEnvironment: ObservableObject {
     /// interview — the audio — behind a row the coaching sweeps skip for having no transcript.
     func refreshRecoverables() {
         let active = coordinator.activeDirs
+        var kept = Set<Int64>()
         recoverableSessions = RecordingStore.unfinalizedSessions(root: recordingsRoot).filter { dir in
             guard !active.contains(dir.lastPathComponent) else { return false }
             guard let id = RecordingStore.readManifest(in: dir)?.sessionId else { return true }
-            return (try? db.sessionHasTranscript(id: id)) != true
+            guard (try? db.sessionHasTranscript(id: id)) == true else { return true }
+            // The start time has to agree as well as the id (see `finalizedDirectories`): ids
+            // restart if the database is recreated, and the notice advises deleting the session.
+            if let started = RecordingStore.readManifest(in: dir)?.startedAt,
+               let date = (try? db.sessionDetail(id: id))?.session.date,
+               abs(started.timeIntervalSince(date)) < 1 { kept.insert(id) }
+            return false
         }
+        if kept != sessionsWithKeptAudio { sessionsWithKeptAudio = kept }
     }
 
     /// Re-transcribes and persists an orphaned session directory (left behind by a

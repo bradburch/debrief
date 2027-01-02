@@ -17,9 +17,8 @@ tell application "System Events" to tell process "Debrief" to click menu item "D
 count stays 0 — a silent no-op, not an error.
 
 Debrief is **not** `LSUIElement`: it has a Dock icon as well as the menu-bar item, so
-`tell process "Dock" to click UI element "Debrief" of list 1` opens the window too. Dropping
-that key did **not** make the `Window` scene open at launch — the app still starts at zero
-windows, which is why `AppDelegate.openMainWindow` is armed from the menu-bar *label* (the
+`tell process "Dock" to click UI element "Debrief" of list 1` opens the window too. The app
+still starts at zero windows, which is why `AppDelegate.openMainWindow` is armed from the menu-bar *label* (the
 only view rendered from launch) rather than from `MainWindow`.
 
 Then drive it via System Events accessibility. Useful paths (macOS 15, verified):

@@ -374,6 +374,10 @@ struct SessionDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.l) {
                 header(d)
+                if env.sessionsWithKeptAudio.contains(sessionId) {
+                    InlineMessage(text: "This recording may not have been fully transcribed, so the transcript may have gaps. The audio is kept. To try again, delete this session, then recover the recording.",
+                                  kind: .warning)
+                }
                 if let renameError {
                     InlineMessage(text: renameError, kind: .error)
                 }
