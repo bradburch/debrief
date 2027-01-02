@@ -401,7 +401,7 @@ final class AppEnvironmentTests: XCTestCase {
         await env.coordinator.awaitAllFinalizes()
         let job = try XCTUnwrap(env.coordinator.finalizeJobs.last)
         XCTAssertNil(job.sessionId)
-        XCTAssertTrue(job.failure?.contains("couldn’t be transcribed") == true, job.failure ?? "nil")
+        XCTAssertTrue(job.failure?.contains("none of the audio could be transcribed") == true, job.failure ?? "nil")
         XCTAssertFalse(job.failure?.contains("check the mic") == true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
         XCTAssertEqual(try db.allSessionSummaries().count, 0)

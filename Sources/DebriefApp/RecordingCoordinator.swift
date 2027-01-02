@@ -25,13 +25,13 @@ public struct SessionMetadata: Sendable {
 public enum FinalizeError: LocalizedError, Equatable {
     /// Every transcribed segment was non-speech, so there is nothing to coach on.
     case noSpeechInRecording
-    /// Nothing was transcribed because chunks threw, not because the call was silent.
+    /// Every chunk threw, so nothing was transcribed: not a silent call.
     case transcriptionFailed
 
     public var errorDescription: String? {
         switch self {
         case .transcriptionFailed:
-            return "the audio couldn’t be transcribed (the speech model failed on every piece). The recording is kept — recover it to try again."
+            return "none of the audio could be transcribed"
         case .noSpeechInRecording:
             return "no speech was transcribed (check the mic and system-audio permissions)"
         }
@@ -791,7 +791,8 @@ public final class RecordingCoordinator: ObservableObject {
             // transcript and still gets coached, and the LLM invents a debrief for an
             // interview it never saw.
             guard inserted > 0 else {
-                throw failedChunks > 0 ? FinalizeError.transcriptionFailed : FinalizeError.noSpeechInRecording
+                throw failedChunks == micChunks.count + sysChunks.count
+                    ? FinalizeError.transcriptionFailed : FinalizeError.noSpeechInRecording
             }
             segmentsInserted = true
             var gaps: String?

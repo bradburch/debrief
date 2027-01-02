@@ -69,7 +69,9 @@ DEBRIEF_RUN_INTEGRATION=1 … swift test --filter ClaudeCodeCLIIntegrationTests
 **Never run `make-app.sh` while a recording is in progress** — it overwrites the running
 executable. Check for a live session first: a `sys-*.wav` or `mic-*.wav` written in the last
 minute means one is recording, so stop it before rebuilding. `"finalized":false` alone does
-not: crashed recordings awaiting recovery and partly transcribed ones stay unfinalized.
+not: crashed recordings awaiting recovery and partly transcribed ones stay unfinalized. But a
+stalled recording can go a minute without writing, so if Debrief is running and an unfinalized
+directory exists with no recent chunk, look at the app before rebuilding.
 
 **Why `make-app.sh` instead of `swift run`:** macOS attaches Microphone/system-audio TCC prompts to the *bundle*, and `CallAlerts` touches `UNUserNotificationCenter`, which traps in an unbundled binary. Always run the app via the `.app`. The script signs with a stable self-signed identity (`Debrief Local Signing`) so TCC grants survive rebuilds — the header comment in the script explains why ad-hoc signing loses grants every build.
 

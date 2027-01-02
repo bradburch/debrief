@@ -375,7 +375,7 @@ struct SessionDetailView: View {
             VStack(alignment: .leading, spacing: Spacing.l) {
                 header(d)
                 if env.sessionsWithKeptAudio.contains(sessionId) {
-                    InlineMessage(text: "Some of this recording couldn’t be transcribed, so the transcript may have gaps. The audio is kept. To try again, delete this session, then recover the recording.",
+                    InlineMessage(text: "This recording may not have been fully transcribed, so the transcript may have gaps. The audio is kept. To try again, delete this session, then recover the recording.",
                                   kind: .warning)
                 }
                 if let renameError {

@@ -360,7 +360,8 @@ final class AppEnvironment: ObservableObject {
             guard let self, await self.coordinator.awaitFinalize(job) != nil else { return }
             // A session that landed with gaps is retried by deleting it and recovering the
             // audio, and that prompt pre-fills from the plan — so the plan stays until then.
-            guard self.coordinator.finalizeJobs.first(where: { $0.id == job })?.failure == nil else { return }
+            guard let finished = self.coordinator.finalizeJobs.first(where: { $0.id == job }),
+                  finished.failure == nil else { return }
             self.deletePlannedCall(id: id)
         })
     }
@@ -481,7 +482,11 @@ final class AppEnvironment: ObservableObject {
             guard !active.contains(dir.lastPathComponent) else { return false }
             guard let id = RecordingStore.readManifest(in: dir)?.sessionId else { return true }
             guard (try? db.sessionHasTranscript(id: id)) == true else { return true }
-            kept.insert(id)
+            // The start time has to agree as well as the id (see `finalizedDirectories`): ids
+            // restart if the database is recreated, and the notice advises deleting the session.
+            if let started = RecordingStore.readManifest(in: dir)?.startedAt,
+               let date = (try? db.sessionDetail(id: id))?.session.date,
+               abs(started.timeIntervalSince(date)) < 1 { kept.insert(id) }
             return false
         }
         if kept != sessionsWithKeptAudio { sessionsWithKeptAudio = kept }
