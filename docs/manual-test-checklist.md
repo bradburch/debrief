@@ -222,3 +222,13 @@ Run after any change to CaptureKit or the coordinator. Build: `./scripts/make-ap
     - "You" must NOT drop to zero when you stop talking: the mic streams continuously, so a
       quiet room is a low bar, not a stale one. A "You" bar that snaps to zero in silence
       means the expiry was wrongly applied to the mic.
+22. **Input device changes mid-call**: start a recording on the built-in mic and speak, then
+    connect AirPods (or plug in a USB mic and make it the default input) and keep speaking,
+    then disconnect them and speak again. "You" must recover within a second or two of each
+    switch. After stopping, run item 16's script: the `mic` chunks must add up to the same
+    length as the `sys` chunks to within about a second, and speech from after each switch
+    must appear in the transcript at the right time relative to "Them". Then repeat on a Mac
+    with no other input by unplugging the only mic: "You" drops to zero, "No audio on mic
+    stream for 60s" appears after a minute, and plugging it back in resumes the track. The
+    unit tests drive this logic with a fake input; only this checks that macOS really
+    announces the change and that the reopened engine is on the new device.

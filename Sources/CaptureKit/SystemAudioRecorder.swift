@@ -208,12 +208,7 @@ public final class SystemAudioRecorder: NSObject, StreamRecorder, @unchecked Sen
             // measures the gap from here rather than re-reporting the whole recording as
             // one. Reporting silence is the only reason metering gets this far.
             if let writer {
-                guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
-                silence.frameLength = frames
-                // AVAudioPCMBuffer does not promise zeroed memory.
-                for buffer in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) {
-                    if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
-                }
+                guard let silence = CaptureAudio.silence(frames: frames, format: format) else { return }
                 do {
                     try writer.append(silence)
                 } catch {

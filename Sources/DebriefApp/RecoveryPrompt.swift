@@ -33,7 +33,7 @@ struct RecoveryPrompt: View {
                     }
                 }
                 Spacer()
-                PrefillMenu(onPlanned: applyPlan, onCalendar: applyCalendar)
+                PrefillMenu(includeOldPlans: true, onPlanned: applyPlan, onCalendar: applyCalendar)
                     .fixedSize()
             }
             // The same menu the stop-form offers (in the header above). Without it, a crash

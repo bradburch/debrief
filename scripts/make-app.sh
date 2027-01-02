@@ -61,9 +61,24 @@ PLIST
 # (CSSMERR_TP_NOT_TRUSTED) so `-v` hides it, yet codesign signs with it fine and
 # the resulting designated requirement is cert-based (stable across rebuilds),
 # which is all TCC needs. Trust is not required.
+#
+# Hardened runtime (`--options runtime`): blocks code injection and unsigned-library
+# loading into a process that holds Microphone and system-audio grants. Under it the mic
+# and the calendar are refused without their entitlements, whatever TCC says. The
+# system-audio tap needs no entitlement, only its usage string above.
+ENTITLEMENTS="$(mktemp)"
+trap 'rm -f "$ENTITLEMENTS"' EXIT
+cat > "$ENTITLEMENTS" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>com.apple.security.device.audio-input</key><true/>
+    <key>com.apple.security.personal-information.calendars</key><true/>
+</dict></plist>
+ENT
 IDENTITY="${DEBRIEF_SIGN_IDENTITY:-Debrief Local Signing}"
 if security find-identity -p codesigning | grep -qF "$IDENTITY"; then
-    codesign --force --sign "$IDENTITY" "$APP"
+    codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$APP"
     echo "Built $APP — signed with stable identity: $IDENTITY"
 else
     codesign --force --sign - "$APP"

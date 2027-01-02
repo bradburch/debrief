@@ -387,6 +387,15 @@ final class AppEnvironmentTests: XCTestCase {
         await env.awaitPlanConsumption()
         XCTAssertNotNil(env.coordinator.finalizeJobs.last?.sessionId)
         XCTAssertEqual(try db.plannedCalls().count, 1)
+
+        // Days later the plan has left the normal list but the recovery prompt still has it.
+        let old = try db.insertPlannedCall(.init(companyName: "Old", role: "",
+                                                 roundType: .technical,
+                                                 scheduledDate: Date(timeIntervalSinceNow: -5 * 86_400),
+                                                 customInstructions: ""))
+        env.refreshPlannedCalls()
+        XCTAssertFalse(env.plannedCalls.contains { $0.id == old.id })
+        XCTAssertTrue(env.recoveryPlans.contains { $0.id == old.id })
     }
 
     /// Every chunk throwing is a transcription failure, not a silent call: "check the mic"
