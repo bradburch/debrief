@@ -23,6 +23,32 @@ public enum CaptureAudio {
         AVLinearPCMIsFloatKey: false,
         AVLinearPCMIsBigEndianKey: false,
     ]
+
+    static func silence(frames: AVAudioFrameCount, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+        silence.frameLength = frames
+        // AVAudioPCMBuffer does not promise zeroed memory.
+        for buffer in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) {
+            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+        }
+        return silence
+    }
+
+    /// The average of every channel, at the same sample rate. Nil for a non-float buffer.
+    static func averagedToMono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let source = buffer.floatChannelData,
+              let format = AVAudioFormat(standardFormatWithSampleRate: buffer.format.sampleRate, channels: 1),
+              let mono = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength),
+              let out = mono.floatChannelData?[0] else { return nil }
+        mono.frameLength = buffer.frameLength
+        let channels = Int(buffer.format.channelCount)
+        for i in 0..<Int(buffer.frameLength) {
+            var sum: Float = 0
+            for c in 0..<channels { sum += source[c][i * buffer.stride] }
+            out[i] = sum / Float(channels)
+        }
+        return mono
+    }
 }
 
 /// Writes incoming PCM buffers (any format) to sequential 16k mono WAV chunk files.
@@ -51,7 +77,10 @@ public final class WavChunkWriter {
         self.chunkFrames = AVAudioFramePosition(chunkDuration * 16_000)
     }
 
-    public func append(_ buffer: AVAudioPCMBuffer) throws {
+    public func append(_ input: AVAudioPCMBuffer) throws {
+        // Past stereo the converter can't be trusted to mix: given channels with no speaker
+        // layout (any multi-input audio interface) it writes pure silence, `downmix` or not.
+        let buffer = input.format.channelCount > 2 ? CaptureAudio.averagedToMono(input) ?? input : input
         if buffer.format != inputFormat { try switchInput(to: buffer.format) }
         if let converter {
             try write(convert(buffer, with: converter))
@@ -97,6 +126,9 @@ public final class WavChunkWriter {
                 throw NSError(domain: "WavChunkWriter", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "No converter for \(format)"])
             }
+            // Off by default, and then stereo to mono keeps the left channel and discards the
+            // right: a call panned right was written as silence. On, it averages the two.
+            fresh.downmix = true
             converter = fresh
         }
         inputFormat = format
