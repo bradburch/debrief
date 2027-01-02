@@ -353,9 +353,11 @@ final class AppEnvironmentTests: XCTestCase {
         let relaunched = try makeEnv(db: db, root: root, transcriber: transcriber)
         XCTAssertTrue(relaunched.recoverableSessions.isEmpty)
         XCTAssertEqual(RecordingStore.chunkURLs(in: dir, prefix: "sys").count, 1, "the launch sweep took it")
+        XCTAssertEqual(relaunched.sessionsWithKeptAudio, [id], "the gap notice must survive a relaunch")
 
         relaunched.deleteSessions([id])
         XCTAssertEqual(relaunched.recoverableSessions, [dir])
+        XCTAssertTrue(relaunched.sessionsWithKeptAudio.isEmpty)
         XCTAssertEqual(RecordingStore.directoriesPendingDeletion(root: root), [])
         _ = try makeEnv(db: db, root: root, transcriber: transcriber)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path), "the launch sweep took it")
@@ -367,6 +369,42 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(db.sessionDetail(id: retried)).segments.count, 2)
         XCTAssertEqual(try db.allSessionSummaries().count, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    /// The retry for a transcript with gaps is delete-then-recover, and that prompt pre-fills
+    /// from the plan, so a partial finalize must not eat it.
+    func testAPartlyTranscribedRecordingKeepsItsPlan() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot()
+        let env = try makeEnv(db: db, root: root, transcriber: ScriptedTranscriber(failing: ["sys-0000.wav"]))
+        let plan = try db.insertPlannedCall(.init(companyName: "Acme", role: "Staff iOS",
+                                                  roundType: .technical, scheduledDate: Date(),
+                                                  customInstructions: "criteria"))
+        let dir = try seedOrphanDir(root: root)
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""),
+                          plannedCallId: plan.id)
+        await env.coordinator.awaitAllFinalizes()
+        await env.awaitPlanConsumption()
+        XCTAssertNotNil(env.coordinator.finalizeJobs.last?.sessionId)
+        XCTAssertEqual(try db.plannedCalls().count, 1)
+    }
+
+    /// Every chunk throwing is a transcription failure, not a silent call: "check the mic"
+    /// sends the user to the wrong place.
+    func testAllChunksFailingIsNotReportedAsSilence() async throws {
+        let db = try AppDatabase.inMemory()
+        let root = try makeRoot()
+        let env = try makeEnv(db: db, root: root,
+                              transcriber: ScriptedTranscriber(failing: ["mic-0000.wav", "sys-0000.wav"]))
+        let dir = try seedOrphanDir(root: root)
+        await env.recover(dir, metadata: .init(company: "Acme", roundType: .technical, notes: ""))
+        await env.coordinator.awaitAllFinalizes()
+        let job = try XCTUnwrap(env.coordinator.finalizeJobs.last)
+        XCTAssertNil(job.sessionId)
+        XCTAssertTrue(job.failure?.contains("couldn’t be transcribed") == true, job.failure ?? "nil")
+        XCTAssertFalse(job.failure?.contains("check the mic") == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
+        XCTAssertEqual(try db.allSessionSummaries().count, 0)
     }
 
     /// Recovery skips a directory whose transcript already landed — but a session ROW alone

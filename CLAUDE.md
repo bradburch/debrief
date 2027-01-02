@@ -67,8 +67,9 @@ DEBRIEF_RUN_INTEGRATION=1 … swift test --filter ClaudeCodeCLIIntegrationTests
 ```
 
 **Never run `make-app.sh` while a recording is in progress** — it overwrites the running
-executable. Check for a live session first (`manifest.json` with `"finalized":false`, or a
-`sys-*.wav` written seconds ago) and stop it before rebuilding.
+executable. Check for a live session first: a `sys-*.wav` or `mic-*.wav` written in the last
+minute means one is recording, so stop it before rebuilding. `"finalized":false` alone does
+not: crashed recordings awaiting recovery and partly transcribed ones stay unfinalized.
 
 **Why `make-app.sh` instead of `swift run`:** macOS attaches Microphone/system-audio TCC prompts to the *bundle*, and `CallAlerts` touches `UNUserNotificationCenter`, which traps in an unbundled binary. Always run the app via the `.app`. The script signs with a stable self-signed identity (`Debrief Local Signing`) so TCC grants survive rebuilds — the header comment in the script explains why ad-hoc signing loses grants every build.
 
@@ -125,7 +126,7 @@ Recording state machine: `.idle → .recording(started:) → .idle` (or `.failed
 
 Coaching runs with `try?` inside `runFinalize` — a failed debrief leaves the session **retryable** (status `pending`/`failed`), never blocks finalization. Settings → "Retry pending debriefs" calls `retryAllPending()`; Settings → "Re-run debriefs on current rubric" calls `recoachAll()`, which re-coaches **already-complete** sessions too (the only way a prompt change reaches existing debriefs).
 
-The response contract is **per-round, not constant** — `generateCoaching(systemPrompt:userMessage:dimensions:)` takes the round's scored keys. The two clients enforce that same contract by *different mechanisms*, so a change to one needs the other:
+The response contract is **per-round, not constant** — `generateCoaching(systemPrompt:userMessage:dimensions:)` takes the round's scored keys. The clients enforce that same contract by two *different mechanisms*, so a change to one needs the other:
 - `AnthropicClient.outputSchema(dimensions:)` — a real JSON schema (`additionalProperties: false` + exhaustive `required`).
 - `OpenAICompatibleClient.formatAppendix(dimensions:)` — **prose**, because these servers disagree on `response_format`. Since `scores` is `[String: Int]`, a local model returning the wrong keys still *decodes*; an explicit key-set check rejects it.
 
