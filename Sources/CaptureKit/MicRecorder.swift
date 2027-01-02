@@ -28,7 +28,10 @@ private final class EngineMicInput: MicInput {
         }
         observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { _ in onDeviceChange() }
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in onBuffer(buffer) }
+        // `format: nil` takes whatever the node has at install time. Passing the format read
+        // above raises an uncatchable exception if the hardware changed in between, which is
+        // likeliest exactly when this runs: during a device switch.
+        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in onBuffer(buffer) }
         do {
             try engine.start()
         } catch {
@@ -136,21 +139,28 @@ public final class MicRecorder: StreamRecorder, @unchecked Sendable {
     /// and the coordinator's "No audio on mic stream" warning comes up.
     private func restart(after stale: Int) {
         guard generation == stale else { return }
-        let firstAttempt = input != nil
-        input?.close()
-        input = nil
         generation += 1
-        do {
-            try openInput()
-            Self.logger.info("MicRecorder: input device changed, capture restarted")
-        } catch {
-            if firstAttempt {
-                onLevel?(0)
-                Self.logger.error("MicRecorder: restart after device change failed, retrying: \(String(describing: error), privacy: .public)")
+        let next = generation
+        // The meter keeps its last reading until told otherwise, and the coordinator drops a
+        // reading that lands within 0.1s of the one before, so zero it on every pass.
+        onLevel?(0)
+        if let old = input {
+            // A device change. Close now, reopen after `retryDelay`: a device that posts a
+            // change on every open (a Bluetooth profile flipping) would otherwise rebuild the
+            // engine in a tight loop. The silence pad covers the wait.
+            old.close()
+            input = nil
+            Self.logger.info("MicRecorder: input device changed, reopening")
+        } else {
+            do {
+                try openInput()
+                Self.logger.info("MicRecorder: capture restarted")
+                return
+            } catch {
+                Self.logger.error("MicRecorder: reopening the microphone failed, retrying: \(String(describing: error), privacy: .public)")
             }
-            let failed = generation
-            control.asyncAfter(deadline: .now() + retryDelay) { [weak self] in self?.restart(after: failed) }
         }
+        control.asyncAfter(deadline: .now() + retryDelay) { [weak self] in self?.restart(after: next) }
     }
 
     private func handle(_ buffer: AVAudioPCMBuffer, from source: Int) {

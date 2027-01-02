@@ -104,6 +104,26 @@ final class MicRecorderTests: XCTestCase {
                        ["mic-0000.wav", "mic-0001.wav", "mic-0002.wav"])
     }
 
+    /// A device that announces a change on every open (a Bluetooth profile flipping) must not
+    /// rebuild the engine in a tight loop: each reopen waits out `retryDelay`.
+    func testADeviceThatChangesOnEveryOpenIsReopenedAtMostOncePerDelay() async throws {
+        let rig = try Rig(retryDelay: 0.1)
+        try rig.recorder.startCapture()
+        let deadline = Date() + 0.55
+        var announced = 0
+        while Date() < deadline {
+            let inputs = rig.inputs
+            if inputs.count > announced, let change = inputs.last?.onDeviceChange {
+                announced = inputs.count
+                change()
+            }
+            usleep(1_000)
+        }
+        try await rig.recorder.stop()
+        XCTAssertGreaterThan(rig.inputs.count, 2, "it must keep reopening")
+        XCTAssertLessThanOrEqual(rig.inputs.count, 8, "one reopen per 0.1s over 0.55s, not thousands")
+    }
+
     /// No device yet is not the end of the recording. The meter reads silent, which is what
     /// brings up the stream warning, and the outage counts in full once a device appears.
     func testAFailedRestartIsReportedAndRetriedUntilADeviceAppears() async throws {
@@ -113,7 +133,10 @@ final class MicRecorderTests: XCTestCase {
         rig.levels = []
         rig.inputs[0].onDeviceChange?()
         rig.waitForInputs(4)
-        XCTAssertEqual(rig.levels, [0])
+        // Zeroed on the change and again on every failed attempt: one zero can be dropped by
+        // the coordinator's display throttle, which would leave the meter showing live audio.
+        XCTAssertGreaterThanOrEqual(rig.levels.count, 3)
+        XCTAssertTrue(rig.levels.allSatisfy { $0 == 0 })
         rig.clock += 4
         rig.speak(1, rate: 48_000)
         try await rig.recorder.stop()
