@@ -40,4 +40,20 @@ final class LevelMeterTests: XCTestCase {
         }
         XCTAssertEqual(LevelMeter.rms(buf), 0.424, accuracy: 0.01)
     }
+
+    /// Non-interleaved channels are separate allocations. Reading only the first metered
+    /// right-only audio as silence, and a silent meter is what raises the stream warning.
+    func testRightOnlyAudioMetersTheSameInEitherLayout() {
+        for interleaved in [true, false] {
+            let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2,
+                                    interleaved: interleaved)!
+            let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 512)!
+            buf.frameLength = 512
+            for i in 0..<512 {
+                buf.floatChannelData![0][i * buf.stride] = 0
+                buf.floatChannelData![1][i * buf.stride] = 0.6
+            }
+            XCTAssertEqual(LevelMeter.rms(buf), 0.424, accuracy: 0.01, "interleaved: \(interleaved)")
+        }
+    }
 }

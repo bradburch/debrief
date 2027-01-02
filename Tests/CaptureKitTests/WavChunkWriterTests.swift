@@ -181,6 +181,37 @@ final class WavChunkWriterTests: XCTestCase {
         XCTAssertGreaterThan(tailRMS, 0.1, "the end of the recording is missing")
     }
 
+    /// Audio on any one channel must reach the mono file. The converter's default for stereo
+    /// keeps the left and discards the right, so a call panned right was written as silence;
+    /// for an interface with more channels and no speaker layout it discards them all.
+    func testAudioOnASingleChannelSurvivesTheDownmix() throws {
+        let quad = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, interleaved: false,
+                                 channelLayout: AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 4)!)
+        let stereo = [true, false].map {
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: $0)!
+        }
+        for format in stereo + [quad] {
+            let channels = Int(format.channelCount)
+            for live in 0..<channels {
+                let (writer, dir) = try makeWriter()
+                defer { try? FileManager.default.removeItem(at: dir) }
+                for _ in 0..<100 {
+                    let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480)!
+                    buf.frameLength = 480
+                    for c in 0..<channels {
+                        for i in 0..<480 { buf.floatChannelData![c][i * buf.stride] = c == live ? 0.8 : 0 }
+                    }
+                    try writer.append(buf)
+                }
+                try writer.finish()
+                let got = try samples(writer.completedChunks)
+                XCTAssertEqual(got.count, 16_000, accuracy: 1)
+                XCTAssertEqual(Double(got[8_000]) / 32_768, 0.8 / Double(channels), accuracy: 0.01,
+                               "channel \(live) of \(format)")
+            }
+        }
+    }
+
     /// The input rate can change under a writer. What the old converter was still holding
     /// belongs before the new audio, and no frames may go missing at the seam.
     func testARateChangeMidStreamLosesNothing() throws {
